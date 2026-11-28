@@ -24,8 +24,11 @@ use crate::gates::Gates;
 use crate::stats::bootstrap::{self, BootstrapConfig};
 use crate::stats::{cv, dsr, moments, pbo, tracking};
 
-/// The `eval_version` of the scores a report writes.
-pub const EVAL_VERSION: &str = "gate-v1";
+/// The `eval_version` of the scores a report writes. `gate-v2` replaces `gate-v1`: the trial
+/// budget and the deflated Sharpe now count the selecting trials (see `scoring`), and the tracking
+/// gate's value is the worst error over every judged stretch and remembered failure, so scores
+/// written under `gate-v1` must not be mixed with these.
+pub const EVAL_VERSION: &str = "gate-v2";
 
 /// How many distinct rules the risk gate writes for every order: an order with fewer on
 /// record was sent without the full set of checks. Taken from the risk crate so it cannot
@@ -273,6 +276,22 @@ pub struct TrackingStretch {
     pub backtest: Vec<f64>,
 }
 
+/// A stretch of paired sessions that was out of band in a tracking run: the judged figures of
+/// [`TrackingStretch`] and the tracking error and largest gap that put it out of band.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackingFailure {
+    /// The first paired session of the stretch.
+    pub first: NaiveDate,
+    /// The last paired session of the stretch.
+    pub last: NaiveDate,
+    /// The number of paired sessions in the stretch.
+    pub sessions: usize,
+    /// The stretch's annualised tracking error.
+    pub tracking_error: f64,
+    /// The stretch's largest gap between the two compounded curves.
+    pub max_gap: f64,
+}
+
 /// What the tracking gate judges: the engine's daily returns and the usable tracking run's over the
 /// same sessions, and what is needed to say whether the comparison is sound.
 ///
@@ -298,6 +317,11 @@ pub struct TrackingInput {
     pub unusable: Option<&'static str>,
     /// Why the series could not be read at all (a malformed or incomplete tracking result).
     pub unreadable: bool,
+    /// Stretches out of band in an OLDER usable tracking run than the one the rest of this input
+    /// comes from: `(first, last, sessions, tracking error, largest gap)`, oldest run first. A
+    /// failure is remembered across runs: any entry here fails the gate. Empty when no run is
+    /// usable (see [`load_inputs`]).
+    pub earlier_failures: Vec<TrackingFailure>,
 }
 
 /// The report for one strategy version.
@@ -407,9 +431,11 @@ const UNUSABLE_SYMBOLS: &str =
 /// with the candidate's inputs (see [`same_inputs`]) and, when the engine's symbols are known,
 /// with exactly those symbols. A newer run that is not usable does not replace an older usable
 /// one. The tracking input (see [`TrackingInput`]) pairs the equity with that run by
-/// [`pair_tracking`]. It is `None` when there is no tracking run or fewer than two equity rows after
-/// the cut. A usable run whose result is incomplete or malformed gives `unreadable: true`. The
-/// candidate is found from the trials already loaded, not queried again.
+/// [`pair_tracking`]. Every other usable run is also paired and judged, and each out-of-band stretch
+/// is kept in [`TrackingInput::earlier_failures`], so a failure is remembered across runs. It is
+/// `None` when there is no tracking run or fewer than two equity rows after the cut. A usable run
+/// whose result is incomplete or malformed gives `unreadable: true`. The candidate is found from
+/// the trials already loaded, not queried again.
 pub async fn load_inputs<C: GenericClient>(
     client: &C,
     version: StrategyVersionId,
@@ -450,6 +476,7 @@ pub async fn load_inputs<C: GenericClient>(
         &equity,
         engine.as_ref().map(|run| run.symbols.as_slice()),
         newest_candidate(&trials, version),
+        &gates,
     );
     Ok(ReportInputs {
         version,
@@ -478,34 +505,76 @@ fn utc_date(ts: UnixNanos) -> Result<NaiveDate, EvalError> {
 /// `environment`. `engine_symbols` are the engine's symbols, when known, and `candidate` is the
 /// version's candidate trial, if any. `None` when there is no tracking run or fewer than two equity
 /// rows. When no run is usable the input has nothing paired and carries the newest run's reason.
+/// Every older usable run is paired with the same equity and its out-of-band stretches are kept as
+/// [`TrackingInput::earlier_failures`], judged against `gates`.
 fn tracking_input(
     runs: &[TrialWithResult],
     environment: &'static str,
     equity: &[(NaiveDate, Decimal)],
     engine_symbols: Option<&[String]>,
     candidate: Option<&TrialSeries>,
+    gates: &Gates,
 ) -> Option<TrackingInput> {
     if equity.len() < 2 || runs.is_empty() {
         return None;
     }
-    let mut newest_reason = None;
-    for (index, run) in runs.iter().enumerate() {
-        let series = TrialSeries::from_stored(run);
-        match unusable_reason(&series, candidate, engine_symbols) {
-            None => return paired_input(run, environment, equity),
-            Some(reason) if index == 0 => newest_reason = Some(reason),
-            Some(_) => {}
-        }
-    }
-    Some(TrackingInput {
-        environment,
-        stretches: Vec::new(),
-        gaps: Vec::new(),
-        leading_skipped: 0,
-        lag_sessions: 0,
-        unusable: newest_reason,
-        unreadable: false,
-    })
+    let usable = |run: &&TrialWithResult| {
+        unusable_reason(&TrialSeries::from_stored(run), candidate, engine_symbols).is_none()
+    };
+    let Some(chosen) = runs.iter().find(usable) else {
+        let newest_reason = runs.first().and_then(|run| {
+            unusable_reason(&TrialSeries::from_stored(run), candidate, engine_symbols)
+        });
+        return Some(TrackingInput {
+            environment,
+            stretches: Vec::new(),
+            gaps: Vec::new(),
+            leading_skipped: 0,
+            lag_sessions: 0,
+            unusable: newest_reason,
+            unreadable: false,
+            earlier_failures: Vec::new(),
+        });
+    };
+    let mut input = paired_input(chosen, environment, equity)?;
+    // Oldest first, so the note and the failures read in time order.
+    let older: Vec<&TrialWithResult> = runs.iter().filter(usable).skip(1).collect();
+    input.earlier_failures = older
+        .iter()
+        .rev()
+        .flat_map(|run| failures_of(run, equity, gates))
+        .collect();
+    Some(input)
+}
+
+/// The stretches of a usable tracking run, paired with `equity` as [`paired_input`] pairs them,
+/// that are out of band (see [`out_of_band`]), oldest first. Only stretches of at least
+/// [`MIN_TRACKING_SESSIONS`] pairs are judged. A run that cannot be read or paired gives nothing.
+fn failures_of(
+    run: &TrialWithResult,
+    equity: &[(NaiveDate, Decimal)],
+    gates: &Gates,
+) -> Vec<TrackingFailure> {
+    let Some((dates, returns)) = tracking_series(&run.result) else {
+        return Vec::new();
+    };
+    let Some(pairing) = pair_tracking(equity, &dates, &returns) else {
+        return Vec::new();
+    };
+    pairing
+        .stretches
+        .iter()
+        .filter_map(|stretch| {
+            let t = judge_stretch(stretch, gates.periods_per_year)??;
+            out_of_band(&t, gates).then_some(TrackingFailure {
+                first: stretch.first,
+                last: stretch.last,
+                sessions: stretch.live.len(),
+                tracking_error: t.tracking_error,
+                max_gap: t.max_gap,
+            })
+        })
+        .collect()
 }
 
 /// Why a tracking run cannot be used, or `None` when it can: it was made from a build with no
@@ -560,6 +629,7 @@ fn paired_input(
         lag_sessions,
         unusable: None,
         unreadable,
+        earlier_failures: Vec::new(),
     })
 }
 
@@ -1420,9 +1490,22 @@ fn stretch_span(stretch: &TrackingStretch) -> String {
     format!("{} to {}", stretch.first, stretch.last)
 }
 
-/// Whether a tracking error and largest gap are both within their limits.
-fn in_band(t: tracking::Tracking, max_error: f64, max_gap: f64) -> bool {
-    t.tracking_error <= max_error && t.max_gap <= max_gap
+/// Whether a tracking run's figures are outside the limits: the tracking error above
+/// `tracking_error_max` or the largest gap above `tracking_gap_max`. A NaN figure is out of band,
+/// as it is not within a limit.
+fn out_of_band(t: &tracking::Tracking, gates: &Gates) -> bool {
+    !(t.tracking_error <= gates.tracking_error_max && t.max_gap <= gates.tracking_gap_max)
+}
+
+/// Judges one stretch: `None` when it has fewer than [`MIN_TRACKING_SESSIONS`] pairs and so is
+/// not judged, `Some(None)` when it is long enough but its figures cannot be computed, and
+/// `Some(Some(t))` with its tracking error and largest gap.
+fn judge_stretch(
+    stretch: &TrackingStretch,
+    periods_per_year: u32,
+) -> Option<Option<tracking::Tracking>> {
+    (stretch.live.len() >= MIN_TRACKING_SESSIONS)
+        .then(|| tracking::tracking(&stretch.live, &stretch.backtest, periods_per_year))
 }
 
 /// The suffix of the tracking gate's notes, for every verdict that is not an unusable run or an
@@ -1472,16 +1555,18 @@ fn left_out_text(input: &TrackingInput) -> String {
 }
 
 /// The tracking gate's note: the newest stretch (judged, or named as under the floor), each judged
-/// earlier stretch, a remark when an earlier stretch is out of band, and the suffix (see
-/// [`left_out_text`]).
+/// earlier stretch, a remark when an earlier stretch is out of band, the stretches remembered from
+/// older tracking runs (see [`TrackingInput::earlier_failures`]), and the suffix (see
+/// [`left_out_text`]). The limits are `gates`.
 fn tracking_note(
     input: &TrackingInput,
     newest: Option<&TrackingStretch>,
     newest_t: Option<Option<tracking::Tracking>>,
     judged_earlier: &[(&TrackingStretch, Option<tracking::Tracking>)],
-    max_error: f64,
-    max_gap: f64,
+    gates: &Gates,
 ) -> String {
+    let max_error = gates.tracking_error_max;
+    let max_gap = gates.tracking_gap_max;
     let environment = input.environment;
     let sessions = newest.map_or(0, |stretch| stretch.live.len());
     let mut parts = vec![match (newest, newest_t) {
@@ -1517,38 +1602,63 @@ fn tracking_note(
     }));
     if judged_earlier
         .iter()
-        .any(|(_, t)| matches!(t, Some(t) if !in_band(*t, max_error, max_gap)))
+        .any(|(_, t)| matches!(t, Some(t) if out_of_band(t, gates)))
     {
         parts.push("; an earlier stretch is out of band".to_owned());
+    }
+    if !input.earlier_failures.is_empty() {
+        let remembered: Vec<String> = input
+            .earlier_failures
+            .iter()
+            .map(|failure| {
+                format!(
+                    "({} to {}, {} sessions: tracking error {:.4}, largest gap {:.4})",
+                    failure.first,
+                    failure.last,
+                    failure.sessions,
+                    failure.tracking_error,
+                    failure.max_gap
+                )
+            })
+            .collect();
+        parts.push(format!(
+            "; an earlier tracking run was out of band {}",
+            remembered.join(", ")
+        ));
     }
     parts.push(left_out_text(input));
     parts.concat()
 }
 
-/// The largest tracking error among the judged stretches that could be computed, `None` when none
-/// could be.
+/// The largest tracking error among the judged stretches that could be computed and the remembered
+/// failures, `None` when there is none.
 fn worst_error(
     newest_t: Option<Option<tracking::Tracking>>,
     judged_earlier: &[(&TrackingStretch, Option<tracking::Tracking>)],
+    remembered: &[TrackingFailure],
 ) -> Option<f64> {
     newest_t
         .flatten()
         .into_iter()
         .chain(judged_earlier.iter().filter_map(|(_, t)| *t))
         .map(|t| t.tracking_error)
+        .chain(remembered.iter().map(|failure| failure.tracking_error))
         .reduce(f64::max)
 }
 
 /// Judges the tracking gate, in this order: no live returns; unreadable; no usable tracking run
 /// (the reason is the note); every stretch of at least `MIN_TRACKING_SESSIONS` pairs is judged and
-/// any out of band fails the gate, whatever the staleness or the newest stretch's length; a run more
-/// than `MAX_TRACKING_LAG_SESSIONS` equity rows behind is not evaluated; a newest stretch under the
-/// floor is not evaluated; otherwise the gate passes. The value is the worst tracking error among
-/// the judged stretches. The note names the newest stretch and each earlier judged stretch.
+/// any out of band fails the gate, whatever the staleness or the newest stretch's length, and so
+/// does any stretch remembered from an older usable run (see
+/// [`TrackingInput::earlier_failures`]); a run more than `MAX_TRACKING_LAG_SESSIONS` equity rows
+/// behind is not evaluated; a newest stretch under the floor is not evaluated; otherwise the gate
+/// passes. The value is the worst tracking error among the judged stretches and the remembered
+/// failures. The note names the newest stretch, each earlier judged stretch and each remembered
+/// failure.
 fn tracking_gate(inputs: &ReportInputs) -> GateResult {
     const NAME: &str = "tracking";
-    let max_error = inputs.gates.tracking_error_max;
-    let max_gap = inputs.gates.tracking_gap_max;
+    let gates = &inputs.gates;
+    let max_error = gates.tracking_error_max;
     let Some(input) = inputs.live.as_ref() else {
         return undecided(NAME, None, Some(max_error), "no live returns yet");
     };
@@ -1568,31 +1678,23 @@ fn tracking_gate(inputs: &ReportInputs) -> GateResult {
             &format!("{why}; make a tracking run from a clean build with the candidate's inputs"),
         );
     }
-    let ppy = inputs.gates.periods_per_year;
+    let ppy = gates.periods_per_year;
     let (newest, earlier) = match input.stretches.split_last() {
         Some((newest, earlier)) => (Some(newest), earlier),
         None => (None, [].as_slice()),
     };
-    let newest_t = newest
-        .filter(|stretch| stretch.live.len() >= MIN_TRACKING_SESSIONS)
-        .map(|stretch| tracking::tracking(&stretch.live, &stretch.backtest, ppy));
+    let newest_t = newest.and_then(|stretch| judge_stretch(stretch, ppy));
     let judged_earlier: Vec<(&TrackingStretch, Option<tracking::Tracking>)> = earlier
         .iter()
-        .filter(|stretch| stretch.live.len() >= MIN_TRACKING_SESSIONS)
-        .map(|stretch| {
-            (
-                stretch,
-                tracking::tracking(&stretch.live, &stretch.backtest, ppy),
-            )
-        })
+        .filter_map(|stretch| judge_stretch(stretch, ppy).map(|t| (stretch, t)))
         .collect();
-    let newest_out = matches!(newest_t, Some(Some(t)) if !in_band(t, max_error, max_gap));
+    let newest_out = matches!(newest_t, Some(Some(t)) if out_of_band(&t, gates));
     let earlier_out = judged_earlier
         .iter()
-        .any(|(_, t)| matches!(t, Some(t) if !in_band(*t, max_error, max_gap)));
-    if newest_out || earlier_out {
-        let worst = worst_error(newest_t, &judged_earlier);
-        let note = tracking_note(input, newest, newest_t, &judged_earlier, max_error, max_gap);
+        .any(|(_, t)| matches!(t, Some(t) if out_of_band(t, gates)));
+    if newest_out || earlier_out || !input.earlier_failures.is_empty() {
+        let worst = worst_error(newest_t, &judged_earlier, &input.earlier_failures);
+        let note = tracking_note(input, newest, newest_t, &judged_earlier, gates);
         return judged(NAME, false, worst, Some(max_error), note);
     }
     if input.lag_sessions > MAX_TRACKING_LAG_SESSIONS {
@@ -1636,8 +1738,8 @@ fn tracking_gate(inputs: &ReportInputs) -> GateResult {
             ),
         );
     }
-    let worst = worst_error(newest_t, &judged_earlier);
-    let note = tracking_note(input, newest, newest_t, &judged_earlier, max_error, max_gap);
+    let worst = worst_error(newest_t, &judged_earlier, &input.earlier_failures);
+    let note = tracking_note(input, newest, newest_t, &judged_earlier, gates);
     judged(NAME, true, worst, Some(max_error), note)
 }
 
