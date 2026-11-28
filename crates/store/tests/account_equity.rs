@@ -263,3 +263,135 @@ async fn a_negative_equity_is_a_db_error() {
     );
     db.drop_db().await.unwrap();
 }
+
+#[tokio::test]
+async fn preferred_is_paper_when_there_are_no_live_rows() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let id = strategy_version::ensure(&client, &version('a', 1))
+        .await
+        .unwrap();
+    account_equity::insert(
+        &client,
+        id,
+        "paper",
+        day(5),
+        dec("100000"),
+        UnixNanos::from(T0),
+    )
+    .await
+    .unwrap();
+    account_equity::insert(
+        &client,
+        id,
+        "paper",
+        day(6),
+        dec("100500"),
+        UnixNanos::from(T0),
+    )
+    .await
+    .unwrap();
+
+    let (environment, rows) = account_equity::preferred(&client, id).await.unwrap();
+
+    assert_eq!(environment, account_equity::PAPER);
+    assert_eq!(rows, vec![(day(5), dec("100000")), (day(6), dec("100500"))]);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn preferred_is_live_as_soon_as_it_has_a_row() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let id = strategy_version::ensure(&client, &version('a', 1))
+        .await
+        .unwrap();
+    account_equity::insert(
+        &client,
+        id,
+        "paper",
+        day(5),
+        dec("100000"),
+        UnixNanos::from(T0),
+    )
+    .await
+    .unwrap();
+    account_equity::insert(
+        &client,
+        id,
+        "paper",
+        day(6),
+        dec("100500"),
+        UnixNanos::from(T0),
+    )
+    .await
+    .unwrap();
+    // One live row, on a later session than any paper row, is enough to prefer the live series.
+    account_equity::insert(&client, id, "live", day(6), dec("42"), UnixNanos::from(T0))
+        .await
+        .unwrap();
+
+    let (environment, rows) = account_equity::preferred(&client, id).await.unwrap();
+
+    assert_eq!(environment, account_equity::LIVE);
+    assert_eq!(rows, vec![(day(6), dec("42"))]);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn preferred_is_paper_and_empty_without_rows() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let id = strategy_version::ensure(&client, &version('a', 1))
+        .await
+        .unwrap();
+
+    let (environment, rows) = account_equity::preferred(&client, id).await.unwrap();
+
+    assert_eq!(environment, account_equity::PAPER);
+    assert!(rows.is_empty());
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn recorded_by_build_is_per_strategy_version() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    // Two builds of one config: same variant, so the same config hash, different git SHAs.
+    let built = strategy_version::ensure(&client, &version('a', 1))
+        .await
+        .unwrap();
+    let other_build = strategy_version::ensure(&client, &version('b', 1))
+        .await
+        .unwrap();
+    assert_ne!(built, other_build);
+    account_equity::insert(
+        &client,
+        built,
+        "paper",
+        day(5),
+        dec("100000"),
+        UnixNanos::from(T0),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        account_equity::recorded_by_build(&client, built)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !account_equity::recorded_by_build(&client, other_build)
+            .await
+            .unwrap()
+    );
+    // The config's series is shared across both builds, which is why `recorded_by_build` exists.
+    assert_eq!(
+        account_equity::daily(&client, other_build, "paper")
+            .await
+            .unwrap(),
+        vec![(day(5), dec("100000"))]
+    );
+    db.drop_db().await.unwrap();
+}

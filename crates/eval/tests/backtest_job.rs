@@ -13,7 +13,7 @@ use std::{
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use nisse_bars::{BarReader, write_bars};
 use nisse_core::{
-    StrategyVersionId, bars_snapshot_id, config_hash,
+    RiskEvent, RiskEventKind, StrategyVersion, StrategyVersionId, bars_snapshot_id, config_hash,
     nautilus::{
         AggregationSource, Bar, BarAggregation, BarSpecification, BarType, InstrumentId, Price,
         PriceType, Quantity, Symbol, UnixNanos, Venue,
@@ -27,7 +27,7 @@ use nisse_eval::{
 use nisse_risk::Limits;
 use nisse_store::{
     Store,
-    tables::{account_equity, scoring, trial_registry, trial_result},
+    tables::{account_equity, risk_event, scoring, strategy_version, trial_registry, trial_result},
     testing::ScratchDb,
 };
 use rust_decimal::Decimal;
@@ -2174,6 +2174,12 @@ async fn live_equity_is_preferred_over_paper_for_the_window() {
     let dir = bars_dir("tracking-live-preferred", &market());
     let job = job(dir.path(), strategy_params());
     let version = traded_unrecorded(&store, &client, &job, live_from()).await;
+    // The tracking run reads the live series, so the engine's live trial must be registered too.
+    let mut symbols = job.symbols.clone();
+    symbols.sort_unstable();
+    trial_registry::insert_live(&client, version, "live", &symbols, live_from(), now())
+        .await
+        .unwrap();
     // Paper runs on to the last bar; live equity stops after ten sessions.
     let all = sessions_from(live_from());
     record_equity(&client, version, "paper", &all).await;
@@ -2189,5 +2195,145 @@ async fn live_equity_is_preferred_over_paper_for_the_window() {
     assert_eq!(outcome.result["sessions"], json!(10));
     let dates = outcome.result["session_dates"].as_array().unwrap();
     assert_eq!(dates.last(), Some(&json!(last_live)));
+    db.drop_db().await.unwrap();
+}
+
+/// Records a `limits_loaded` risk event at `now()` with the given hash, as the engine does when
+/// it loads a limits file.
+async fn record_limits_loaded(client: &Client, hash: &str) {
+    let event = RiskEvent {
+        kind: RiskEventKind::LimitsLoaded,
+        detail: json!({"hash": hash, "limits": {}}),
+        ts: now(),
+    };
+    risk_event::insert_many(client, std::slice::from_ref(&event))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_from_another_build_than_the_engine_ran_is_refused() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-other-build", &market());
+    let job = job(dir.path(), strategy_params());
+    // The engine ran another build (another git SHA) of the same config: same config hash and
+    // params, so the live trial and the equity are the config's, but under a different version.
+    let params = strategy_params();
+    let engine_build = StrategyVersion {
+        git_sha: "b".repeat(40),
+        config_hash: config_hash(&params),
+        params,
+        parent_id: None,
+        ts: now(),
+    };
+    let engine_version = strategy_version::ensure(&client, &engine_build)
+        .await
+        .unwrap();
+    let mut symbols = job.symbols.clone();
+    symbols.sort_unstable();
+    trial_registry::insert_live(
+        &client,
+        engine_version,
+        "live",
+        &symbols,
+        live_from(),
+        now(),
+    )
+    .await
+    .unwrap();
+    record_equity(&client, engine_version, "live", &sessions_from(live_from())).await;
+    let before = trial_count(&client).await;
+
+    let err = run_backtest_job(&store, &job, tracking_options(), now())
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("must be made from a build the engine has run for this config"),
+        "{err}"
+    );
+    assert_eq!(trial_count(&client).await, before);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_with_other_limits_than_the_engine_loaded_is_refused() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-other-limits", &market());
+    let job = job(dir.path(), strategy_params());
+    traded(&store, &client, &job, live_from()).await;
+    record_limits_loaded(&client, "00000000deadbeef").await;
+    let before = trial_count(&client).await;
+
+    let err = run_backtest_job(&store, &job, tracking_options(), now())
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("must use the limits file the engine last loaded"),
+        "{err}"
+    );
+    assert_eq!(trial_count(&client).await, before);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_with_the_limits_the_engine_loaded_is_accepted() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-same-limits", &market());
+    let job = job(dir.path(), strategy_params());
+    traded(&store, &client, &job, live_from()).await;
+    // The hash of this job's limits file, as an ordinary run stores it.
+    let ordinary = run_backtest_job(&store, &job, options(true, false, false), now())
+        .await
+        .unwrap();
+    let hash = ordinary.result["limits_hash"].as_str().unwrap().to_owned();
+    record_limits_loaded(&client, &hash).await;
+
+    let outcome = run_backtest_job(&store, &job, tracking_options(), now())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.result["tracking"], json!(true));
+    assert_eq!(outcome.result["limits_hash"], json!(hash));
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_whose_bars_end_before_the_first_recorded_session_is_refused() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-equity-after-bars", &market());
+    let job = job(dir.path(), strategy_params());
+    // The engine's live trial starts inside the bars, but its first recorded equity is dated
+    // 5 July 2021, after the last bar (2 July 2021).
+    let version = traded_unrecorded(&store, &client, &job, live_from()).await;
+    let mut symbols = job.symbols.clone();
+    symbols.sort_unstable();
+    trial_registry::insert_live(&client, version, "live", &symbols, live_from(), now())
+        .await
+        .unwrap();
+    record_equity(&client, version, "live", &[utc(2021, 7, 5, 0, 0, 0, 0)]).await;
+    let before = trial_count(&client).await;
+
+    let err = run_backtest_job(&store, &job, tracking_options(), now())
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("must reach the first recorded session"),
+        "{err}"
+    );
+    assert_eq!(trial_count(&client).await, before);
     db.drop_db().await.unwrap();
 }
