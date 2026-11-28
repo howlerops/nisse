@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use nisse_core::nautilus::UnixNanos;
 use nisse_core::{EvalScore, StrategyVersionId, SubjectType};
 use nisse_store::StoreError;
@@ -302,13 +302,15 @@ pub struct TrackingInput {
     pub stretches: Vec<TrackingStretch>,
     /// The sessions that could not be paired, ascending (see [`pair_tracking`]).
     pub gaps: Vec<NaiveDate>,
-    /// Equity rows skipped before the engine first traded (see [`pair_tracking`]).
+    /// Equity rows left out before the comparison starts: the leading sessions before the engine
+    /// first traded (see [`pair_tracking`]), and for a run that began with a change of universe
+    /// the rows of its first month (see [`segments`]).
     pub leading_skipped: usize,
-    /// Equity rows dated after the tracking run's last session.
+    /// Equity rows dated after the tracking run's last session, among the rows compared.
     pub lag_sessions: usize,
     /// `None` when a usable tracking run was found. Otherwise the fixed reason the newest tracking
     /// run is not usable: it has uncommitted changes in its build, it does not have the candidate's
-    /// inputs, or it does not have the symbols the engine trades.
+    /// inputs or start date, or it does not have the symbols the engine trades.
     pub unusable: Option<&'static str>,
     /// Why the series could not be read at all (a malformed or incomplete tracking result).
     pub unreadable: bool,
@@ -407,8 +409,8 @@ const UNUSABLE_DIRTY: &str =
     "the newest tracking run was made from a build with uncommitted changes";
 
 /// The text of [`TrackingInput::unusable`] when the newest tracking run does not have the
-/// candidate's inputs.
-const UNUSABLE_INPUTS: &str = "the newest tracking run does not have the same inputs as the candidate backtest (costs, symbols, limits, starting cash, seed)";
+/// candidate's inputs or requested start date.
+const UNUSABLE_INPUTS: &str = "the newest tracking run does not have the same inputs as the candidate backtest (costs, symbols, limits, starting cash, seed, start date)";
 
 /// The text of [`TrackingInput::unusable`] when the newest tracking run does not have the symbols
 /// the engine trades.
@@ -418,8 +420,19 @@ const UNUSABLE_SYMBOLS: &str =
 /// One engine run's equity rows and the symbols it trades. `symbols` is `None` when the run is not
 /// known (hand-inserted equity, with no `live` trial).
 struct Segment<'a> {
+    /// The rows the comparison pairs: every equity row of the run, except the rows of its first
+    /// month when the run began with a change of universe (see [`segments`]).
     rows: Vec<(NaiveDate, Decimal)>,
+    /// The rows left out of `rows` by that rule.
+    dropped: usize,
     symbols: Option<&'a [String]>,
+}
+
+impl Segment<'_> {
+    /// The run's equity rows, the ones left out included.
+    fn equity_rows(&self) -> usize {
+        self.rows.len() + self.dropped
+    }
 }
 
 /// A stored tracking run with its series read once, so the run is parsed once per load.
@@ -512,6 +525,11 @@ fn utc_date(ts: UnixNanos) -> Result<NaiveDate, EvalError> {
 /// The engine runs' segments of `equity` (see [`load_inputs`]), oldest run first. `runs` are the
 /// `live` trials of the config, oldest first. Each segment's rows are ascending by date, as `equity`
 /// is. Fails only when a run's start is out of range.
+///
+/// Only the first run is compared from its first session: it starts in cash and [`pair_tracking`]
+/// skips the leading sessions. Every later run began with a change of universe, and nothing forces
+/// a rebalance then, so its first month is not compared: its rows dated in the month of its first
+/// row are left out (counted in `dropped`), and the rest are what is paired.
 fn segments<'a>(
     runs: &'a [trial_registry::LiveRun],
     equity: &[(NaiveDate, Decimal)],
@@ -519,6 +537,7 @@ fn segments<'a>(
     if runs.is_empty() {
         return Ok(vec![Segment {
             rows: equity.to_vec(),
+            dropped: 0,
             symbols: None,
         }]);
     }
@@ -536,22 +555,47 @@ fn segments<'a>(
         .iter()
         .zip(starts.iter().copied())
         .zip(ends)
-        .map(|((run, from), until)| Segment {
-            rows: equity
+        .enumerate()
+        .map(|(index, ((run, from), until))| {
+            let rows: Vec<(NaiveDate, Decimal)> = equity
                 .iter()
                 .filter(|(day, _)| *day >= from && until.is_none_or(|end| *day < end))
                 .copied()
-                .collect(),
-            symbols: Some(run.symbols.as_slice()),
+                .collect();
+            let (dropped, rows) = if index == 0 {
+                (0, rows)
+            } else {
+                leave_out_first_month(rows)
+            };
+            Segment {
+                rows,
+                dropped,
+                symbols: Some(run.symbols.as_slice()),
+            }
         })
         .collect())
 }
 
+/// The rows of a run that began with a change of universe, without the rows dated in the month of
+/// its first row (the rows are ascending, so these lead), and how many were left out (see
+/// [`segments`]).
+fn leave_out_first_month(rows: Vec<(NaiveDate, Decimal)>) -> (usize, Vec<(NaiveDate, Decimal)>) {
+    let Some(first) = rows.first().map(|row| row.0) else {
+        return (0, rows);
+    };
+    let month = (first.year(), first.month());
+    let dropped = rows
+        .iter()
+        .take_while(|(day, _)| (day.year(), day.month()) == month)
+        .count();
+    (dropped, rows.into_iter().skip(dropped).collect())
+}
+
 /// The tracking input of the current segment (the last of `segments`) against `runs` (newest
-/// first). `None` when there is no tracking run, when no segment has two equity rows, or when the
-/// current segment has fewer than two and no earlier segment has a stretch out of band.
-/// `candidate` is the version's candidate trial, if any. The earlier segments' and the other runs'
-/// remembered failures go in [`TrackingInput::earlier_failures`].
+/// first). `None` when there is no tracking run, when no segment has two equity rows (left-out
+/// rows count), or when the current segment has fewer than two and no earlier segment has a
+/// stretch out of band. `candidate` is the version's candidate trial, if any. The earlier
+/// segments' and the other runs' remembered failures go in [`TrackingInput::earlier_failures`].
 fn tracking_input(
     runs: &[TrackingRun],
     environment: &'static str,
@@ -559,7 +603,7 @@ fn tracking_input(
     candidate: Option<&TrialSeries>,
     gates: &Gates,
 ) -> Option<TrackingInput> {
-    if runs.is_empty() || segments.iter().all(|segment| segment.rows.len() < 2) {
+    if runs.is_empty() || segments.iter().all(|segment| segment.equity_rows() < 2) {
         return None;
     }
     let (current, earlier) = segments.split_last()?;
@@ -584,15 +628,15 @@ fn tracking_input(
 }
 
 /// The tracking input of the current segment's own newest usable run (see [`tracking_input`]).
-/// `None` when the segment has fewer than two equity rows. When no run is usable the input has
-/// nothing paired and carries the newest run's reason.
+/// `None` when the segment has fewer than two equity rows (left-out rows count). When no run is
+/// usable the input has nothing paired and carries the newest run's reason.
 fn own_input(
     runs: &[TrackingRun],
     environment: &'static str,
     current: &Segment<'_>,
     candidate: Option<&TrialSeries>,
 ) -> Option<TrackingInput> {
-    if current.rows.len() < 2 {
+    if current.equity_rows() < 2 {
         return None;
     }
     let Some(chosen) = runs.iter().find(|run| usable_on(run, current, candidate)) else {
@@ -610,7 +654,7 @@ fn own_input(
             earlier_failures: Vec::new(),
         });
     };
-    paired_input(&chosen.stored, environment, &current.rows)
+    Some(paired_input(&chosen.stored, environment, current))
 }
 
 /// The failures remembered for the current segment (see [`load_inputs`]): the out-of-band stretches
@@ -715,8 +759,8 @@ fn failures_of(
 }
 
 /// Why a tracking run cannot be used, or `None` when it can: it was made from a build with no
-/// uncommitted changes, it has the candidate's inputs (see [`same_inputs`]) and, when the engine's
-/// symbols are known, exactly those symbols as a set.
+/// uncommitted changes, it has the candidate's inputs (see [`same_inputs`]) and the candidate's
+/// requested start date and, when the engine's symbols are known, exactly those symbols as a set.
 fn unusable_reason(
     run: &TrialSeries,
     candidate: Option<&TrialSeries>,
@@ -725,7 +769,7 @@ fn unusable_reason(
     if run.dirty_build != Some(false) {
         return Some(UNUSABLE_DIRTY);
     }
-    if !candidate.is_some_and(|c| same_inputs(c, run)) {
+    if !candidate.is_some_and(|c| same_inputs(c, run) && c.requested_start == run.requested_start) {
         return Some(UNUSABLE_INPUTS);
     }
     let symbols = engine_symbols?;
@@ -733,41 +777,43 @@ fn unusable_reason(
     (symbol_set(&run.symbols) != Some(engine)).then_some(UNUSABLE_SYMBOLS)
 }
 
-/// The tracking input of a usable tracking run: its sessions paired with `equity` by
-/// [`pair_tracking`]. `None` only when `equity` has fewer than two rows.
+/// The tracking input of a usable tracking run: the segment's rows paired by [`pair_tracking`]. The
+/// rows left out by [`segments`] count in `leading_skipped`. Fewer than two rows to pair pair
+/// nothing and name no gap.
 fn paired_input(
     run: &TrialWithResult,
     environment: &'static str,
-    equity: &[(NaiveDate, Decimal)],
-) -> Option<TrackingInput> {
+    segment: &Segment<'_>,
+) -> TrackingInput {
+    let rows = segment.rows.as_slice();
     let parsed = tracking_series(&run.result);
     // Every equity row is newer than a run with no session at all.
     let lag_sessions = match parsed.as_ref().and_then(|(dates, _)| dates.last()) {
-        Some(last) => equity.iter().filter(|(day, _)| day > last).count(),
-        None => equity.len(),
+        Some(last) => rows.iter().filter(|(day, _)| day > last).count(),
+        None => rows.len(),
     };
     let (stretches, gaps, leading_skipped, unreadable) = match parsed {
         None => (Vec::new(), Vec::new(), 0, true),
-        Some((dates, returns)) => {
-            let pairing = pair_tracking(equity, &dates, &returns)?;
-            (
+        Some((dates, returns)) => match pair_tracking(rows, &dates, &returns) {
+            Some(pairing) => (
                 pairing.stretches,
                 pairing.gaps,
                 pairing.leading_skipped,
                 pairing.malformed,
-            )
-        }
+            ),
+            None => (Vec::new(), Vec::new(), 0, false),
+        },
     };
-    Some(TrackingInput {
+    TrackingInput {
         environment,
         stretches,
         gaps,
-        leading_skipped,
+        leading_skipped: segment.dropped + leading_skipped,
         lag_sessions,
         unusable: None,
         unreadable,
         earlier_failures: Vec::new(),
-    })
+    }
 }
 
 /// The tracking run's session dates and returns, when its result is complete, every return is a
@@ -1042,7 +1088,8 @@ fn newest_candidate(trials: &[TrialSeries], version: StrategyVersionId) -> Optio
 /// are equal; a value that is not a decimal string is not), and the symbol arrays hold the same
 /// set of strings (order and duplicates ignored; a non-string element is not). The result also
 /// depends on the risk limits, the starting cash and the seed, so those must be recorded and
-/// equal on both sides; a missing value is never equal.
+/// equal on both sides; a missing value is never equal. The requested start date is compared
+/// by the tracking gate, next to this (see [`unusable_reason`]).
 fn same_inputs(a: &TrialSeries, b: &TrialSeries) -> bool {
     same_costs(&a.costs, &b.costs)
         && same_symbols(&a.symbols, &b.symbols)
@@ -1652,7 +1699,7 @@ fn left_out_text(input: &TrackingInput) -> String {
     let mut parts = Vec::new();
     if input.leading_skipped > 0 {
         parts.push(format!(
-            "; {} leading sessions before the engine first traded are left out",
+            "; {} leading sessions are left out (before the engine first traded, or before the first month end after a change of universe)",
             input.leading_skipped
         ));
     }
