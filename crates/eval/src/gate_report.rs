@@ -257,8 +257,9 @@ pub struct ReportInputs {
     /// Orders of this version sent beyond the intent. Zero means the risk gate has nothing to
     /// judge.
     pub sent_orders: u64,
-    /// What the tracking gate judges. `None` when there is no tracking run or fewer than two
-    /// equity rows (see [`load_inputs`]).
+    /// What the tracking gate judges. `None` when there is no tracking run, when no engine run has
+    /// two equity rows, or when the current run has fewer than two and no earlier run is out of
+    /// band (see [`load_inputs`]).
     pub live: Option<TrackingInput>,
 }
 
@@ -292,12 +293,13 @@ pub struct TrackingFailure {
     pub max_gap: f64,
 }
 
-/// What the tracking gate judges: the engine's daily returns and the usable tracking run's over the
-/// same sessions, and what is needed to say whether the comparison is sound.
+/// What the tracking gate judges: the current engine run's daily returns and the usable tracking
+/// run's over the same sessions, and what is needed to say whether the comparison is sound.
 ///
-/// The tracking run is the newest one that is usable (see [`load_inputs`]). When none is, the
-/// series are empty, `lag_sessions` and `leading_skipped` are 0, and `unusable` says why the newest
-/// run is not usable.
+/// The tracking run is the newest one that is usable for the current run (see [`load_inputs`]).
+/// When none is, the series are empty, `lag_sessions` and `leading_skipped` are 0, and `unusable`
+/// says why the newest run is not usable. When the current run has fewer than two equity rows the
+/// series are empty too, and the input exists only to carry `earlier_failures`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackingInput {
     /// `paper` or `live`: whose equity was read.
@@ -317,10 +319,11 @@ pub struct TrackingInput {
     pub unusable: Option<&'static str>,
     /// Why the series could not be read at all (a malformed or incomplete tracking result).
     pub unreadable: bool,
-    /// Stretches out of band in an OLDER usable tracking run than the one the rest of this input
-    /// comes from: `(first, last, sessions, tracking error, largest gap)`, oldest run first. A
-    /// failure is remembered across runs: any entry here fails the gate. Empty when no run is
-    /// usable (see [`load_inputs`]).
+    /// Out-of-band stretches remembered from the other engine runs, without repeats (see
+    /// [`load_inputs`]): first every earlier run's (oldest run first, each against the tracking
+    /// runs with that run's symbols), then the other usable tracking runs' against the current run.
+    /// A failure is remembered across runs: any entry here fails the gate, whatever the current
+    /// run's stretches are.
     pub earlier_failures: Vec<TrackingFailure>,
 }
 
@@ -419,23 +422,43 @@ const UNUSABLE_INPUTS: &str = "the newest tracking run does not have the same in
 const UNUSABLE_SYMBOLS: &str =
     "the newest tracking run does not have the symbols the engine trades";
 
+/// One engine run's equity rows and the symbols it trades. `symbols` is `None` when the run is not
+/// known (hand-inserted equity, with no `live` trial).
+struct Segment<'a> {
+    rows: Vec<(NaiveDate, Decimal)>,
+    symbols: Option<&'a [String]>,
+}
+
+/// A stored tracking run with its series read once, so the run is parsed once per load.
+struct TrackingRun {
+    series: TrialSeries,
+    stored: TrialWithResult,
+}
+
 /// Loads the inputs for `version` from the store.
 ///
-/// The equity is the `live` environment's rows if it has any, else `paper`'s. The engine's current
-/// run is the newest `live` trial of the config in that environment (see
-/// [`trial_registry::latest_live`]). When there is one, equity rows dated before the UTC date of its
-/// start are left out: they belong to another universe. When there is none (hand-inserted equity),
-/// every row is kept and the engine's symbols are unknown.
+/// The equity is the `live` environment's rows if it has any, else `paper`'s. The engine's runs
+/// are every `live` trial of the config in that environment, oldest first (see
+/// [`trial_registry::live_runs`]). They cut the equity into segments: run `i` covers the rows
+/// dated from the UTC date of its start up to that of the next run's start (the last run has no
+/// upper bound). Rows before the first run belong to no segment and are left out. When there is no
+/// run at all (hand-inserted equity), every row is one segment and the engine's symbols are unknown.
 ///
-/// The tracking run is the newest usable one, in `runs` order (newest first): from a clean build,
-/// with the candidate's inputs (see [`same_inputs`]) and, when the engine's symbols are known,
-/// with exactly those symbols. A newer run that is not usable does not replace an older usable
-/// one. The tracking input (see [`TrackingInput`]) pairs the equity with that run by
-/// [`pair_tracking`]. Every other usable run is also paired and judged, and each out-of-band stretch
-/// is kept in [`TrackingInput::earlier_failures`], so a failure is remembered across runs. It is
-/// `None` when there is no tracking run or fewer than two equity rows after the cut. A usable run
-/// whose result is incomplete or malformed gives `unreadable: true`. The candidate is found from
-/// the trials already loaded, not queried again.
+/// The current segment is the last run's. Its tracking input is built as follows. The tracking run
+/// is the newest usable one for it, in `runs` order (newest first): from a clean build, with the
+/// candidate's inputs (see [`same_inputs`]) and exactly the segment's symbols. A newer run that is
+/// not usable does not replace an older usable one. The input pairs the current segment's equity
+/// with that run by [`pair_tracking`].
+///
+/// A failure is remembered across runs (see [`TrackingInput::earlier_failures`]). Every earlier
+/// segment is paired with each tracking run that is usable for its own symbols. The other usable
+/// runs of the current segment are paired with it too. Out-of-band stretches of these are kept, with
+/// repeats removed.
+///
+/// The input is `None` when there is no tracking run, when no segment has two equity rows, or when
+/// the current segment has fewer than two and no earlier stretch is out of band. A usable run whose
+/// result is incomplete or malformed gives `unreadable: true`. The candidate is found from the
+/// trials already loaded, not queried again.
 pub async fn load_inputs<C: GenericClient>(
     client: &C,
     version: StrategyVersionId,
@@ -461,20 +484,20 @@ pub async fn load_inputs<C: GenericClient>(
             (LIVE_ENVIRONMENT, live)
         }
     };
-    let engine = trial_registry::latest_live(client, version, Some(environment)).await?;
-    let equity: Vec<(NaiveDate, Decimal)> = match engine.as_ref() {
-        Some(run) => {
-            let from = utc_date(run.start)?;
-            equity.into_iter().filter(|(day, _)| *day >= from).collect()
-        }
-        None => equity,
-    };
-    let runs = scoring::tracking_results(client, version).await?;
+    let engine_runs = trial_registry::live_runs(client, version, Some(environment)).await?;
+    let pieces = segments(&engine_runs, &equity)?;
+    let runs: Vec<TrackingRun> = scoring::tracking_results(client, version)
+        .await?
+        .into_iter()
+        .map(|stored| TrackingRun {
+            series: TrialSeries::from_stored(&stored),
+            stored,
+        })
+        .collect();
     let live = tracking_input(
         &runs,
         environment,
-        &equity,
-        engine.as_ref().map(|run| run.symbols.as_slice()),
+        &pieces,
         newest_candidate(&trials, version),
         &gates,
     );
@@ -501,30 +524,96 @@ fn utc_date(ts: UnixNanos) -> Result<NaiveDate, EvalError> {
         .ok_or_else(|| EvalError::Store(StoreError::Data(format!("time {ts} out of range"))))
 }
 
-/// The tracking input of the newest usable run in `runs` (newest first) against the `equity` of
-/// `environment`. `engine_symbols` are the engine's symbols, when known, and `candidate` is the
-/// version's candidate trial, if any. `None` when there is no tracking run or fewer than two equity
-/// rows. When no run is usable the input has nothing paired and carries the newest run's reason.
-/// Every older usable run is paired with the same equity and its out-of-band stretches are kept as
-/// [`TrackingInput::earlier_failures`], judged against `gates`.
-fn tracking_input(
-    runs: &[TrialWithResult],
-    environment: &'static str,
+/// The engine runs' segments of `equity` (see [`load_inputs`]), oldest run first. `runs` are the
+/// `live` trials of the config, oldest first. Each segment's rows are ascending by date, as `equity`
+/// is. Fails only when a run's start is out of range.
+fn segments<'a>(
+    runs: &'a [trial_registry::LiveRun],
     equity: &[(NaiveDate, Decimal)],
-    engine_symbols: Option<&[String]>,
+) -> Result<Vec<Segment<'a>>, EvalError> {
+    if runs.is_empty() {
+        return Ok(vec![Segment {
+            rows: equity.to_vec(),
+            symbols: None,
+        }]);
+    }
+    let starts = runs
+        .iter()
+        .map(|run| utc_date(run.start))
+        .collect::<Result<Vec<NaiveDate>, EvalError>>()?;
+    let ends = starts
+        .iter()
+        .skip(1)
+        .copied()
+        .map(Some)
+        .chain(std::iter::once(None));
+    Ok(runs
+        .iter()
+        .zip(starts.iter().copied())
+        .zip(ends)
+        .map(|((run, from), until)| Segment {
+            rows: equity
+                .iter()
+                .filter(|(day, _)| *day >= from && until.is_none_or(|end| *day < end))
+                .copied()
+                .collect(),
+            symbols: Some(run.symbols.as_slice()),
+        })
+        .collect())
+}
+
+/// The tracking input of the current segment (the last of `segments`) against `runs` (newest
+/// first). `None` when there is no tracking run, when no segment has two equity rows, or when the
+/// current segment has fewer than two and no earlier segment has a stretch out of band.
+/// `candidate` is the version's candidate trial, if any. The earlier segments' and the other runs'
+/// remembered failures go in [`TrackingInput::earlier_failures`].
+fn tracking_input(
+    runs: &[TrackingRun],
+    environment: &'static str,
+    segments: &[Segment<'_>],
     candidate: Option<&TrialSeries>,
     gates: &Gates,
 ) -> Option<TrackingInput> {
-    if equity.len() < 2 || runs.is_empty() {
+    if runs.is_empty() || segments.iter().all(|segment| segment.rows.len() < 2) {
         return None;
     }
-    let usable = |run: &&TrialWithResult| {
-        unusable_reason(&TrialSeries::from_stored(run), candidate, engine_symbols).is_none()
-    };
-    let Some(chosen) = runs.iter().find(usable) else {
-        let newest_reason = runs.first().and_then(|run| {
-            unusable_reason(&TrialSeries::from_stored(run), candidate, engine_symbols)
-        });
+    let (current, earlier) = segments.split_last()?;
+    let remembered = remembered_failures(runs, earlier, current, candidate, gates);
+    match own_input(runs, environment, current, candidate) {
+        Some(input) => Some(TrackingInput {
+            earlier_failures: remembered,
+            ..input
+        }),
+        None if remembered.is_empty() => None,
+        None => Some(TrackingInput {
+            environment,
+            stretches: Vec::new(),
+            gaps: Vec::new(),
+            leading_skipped: 0,
+            lag_sessions: 0,
+            unusable: None,
+            unreadable: false,
+            earlier_failures: remembered,
+        }),
+    }
+}
+
+/// The tracking input of the current segment's own newest usable run (see [`tracking_input`]).
+/// `None` when the segment has fewer than two equity rows. When no run is usable the input has
+/// nothing paired and carries the newest run's reason.
+fn own_input(
+    runs: &[TrackingRun],
+    environment: &'static str,
+    current: &Segment<'_>,
+    candidate: Option<&TrialSeries>,
+) -> Option<TrackingInput> {
+    if current.rows.len() < 2 {
+        return None;
+    }
+    let Some(chosen) = runs.iter().find(|run| usable_on(run, current, candidate)) else {
+        let newest_reason = runs
+            .first()
+            .and_then(|run| unusable_reason(&run.series, candidate, current.symbols));
         return Some(TrackingInput {
             environment,
             stretches: Vec::new(),
@@ -536,15 +625,78 @@ fn tracking_input(
             earlier_failures: Vec::new(),
         });
     };
-    let mut input = paired_input(chosen, environment, equity)?;
-    // Oldest first, so the note and the failures read in time order.
-    let older: Vec<&TrialWithResult> = runs.iter().filter(usable).skip(1).collect();
-    input.earlier_failures = older
+    paired_input(&chosen.stored, environment, &current.rows)
+}
+
+/// The failures remembered for the current segment (see [`load_inputs`]): the out-of-band stretches
+/// of each earlier segment against the runs usable for its symbols, then those of the other usable
+/// runs of the current segment (all but the newest usable one, which [`own_input`] judges), oldest
+/// run first. Repeats are left out.
+fn remembered_failures(
+    runs: &[TrackingRun],
+    earlier: &[Segment<'_>],
+    current: &Segment<'_>,
+    candidate: Option<&TrialSeries>,
+    gates: &Gates,
+) -> Vec<TrackingFailure> {
+    let from_earlier = earlier
+        .iter()
+        .flat_map(|segment| segment_failures(runs, segment, candidate, gates));
+    // Usable runs, newest first: the first is the one `own_input` judges.
+    let others: Vec<&TrackingRun> = runs
+        .iter()
+        .filter(|run| usable_on(run, current, candidate))
+        .skip(1)
+        .collect();
+    let from_current = others
         .iter()
         .rev()
-        .flat_map(|run| failures_of(run, equity, gates))
-        .collect();
-    Some(input)
+        .flat_map(|run| failures_of(&run.stored, &current.rows, gates));
+    without_repeats(from_earlier.chain(from_current).collect())
+}
+
+/// The out-of-band stretches of `segment`, against each tracking run usable for its symbols,
+/// oldest run first.
+fn segment_failures(
+    runs: &[TrackingRun],
+    segment: &Segment<'_>,
+    candidate: Option<&TrialSeries>,
+    gates: &Gates,
+) -> Vec<TrackingFailure> {
+    runs.iter()
+        .rev()
+        .filter(|run| usable_on(run, segment, candidate))
+        .flat_map(|run| failures_of(&run.stored, &segment.rows, gates))
+        .collect()
+}
+
+/// Whether `run` is usable for `segment`: clean, with the candidate's inputs and the segment's
+/// symbols (see [`unusable_reason`]).
+fn usable_on(run: &TrackingRun, segment: &Segment<'_>, candidate: Option<&TrialSeries>) -> bool {
+    unusable_reason(&run.series, candidate, segment.symbols).is_none()
+}
+
+/// `failures` without a repeat of a stretch (the same first session, last session and sessions),
+/// keeping the first of each.
+fn without_repeats(failures: Vec<TrackingFailure>) -> Vec<TrackingFailure> {
+    let mut seen = BTreeSet::new();
+    failures
+        .into_iter()
+        .filter(|failure| seen.insert((failure.first, failure.last, failure.sessions)))
+        .collect()
+}
+
+/// The sentence the tracking gate's note carries when the newest run could not be compared at all
+/// (unreadable or unusable), or nothing when it could.
+fn incomparable_text(input: &TrackingInput) -> String {
+    if input.unreadable {
+        "; the newest tracking run could not be computed: its result is incomplete or malformed"
+            .to_owned()
+    } else if let Some(why) = input.unusable {
+        format!("; the newest tracking run cannot be compared: {why}")
+    } else {
+        String::new()
+    }
 }
 
 /// The stretches of a usable tracking run, paired with `equity` as [`paired_input`] pairs them,
@@ -1556,8 +1708,9 @@ fn left_out_text(input: &TrackingInput) -> String {
 
 /// The tracking gate's note: the newest stretch (judged, or named as under the floor), each judged
 /// earlier stretch, a remark when an earlier stretch is out of band, the stretches remembered from
-/// older tracking runs (see [`TrackingInput::earlier_failures`]), and the suffix (see
-/// [`left_out_text`]). The limits are `gates`.
+/// older tracking runs (see [`TrackingInput::earlier_failures`]), why the newest run could not be
+/// compared when it could not (see [`incomparable_text`]), and the suffix (see [`left_out_text`]).
+/// The limits are `gates`.
 fn tracking_note(
     input: &TrackingInput,
     newest: Option<&TrackingStretch>,
@@ -1626,6 +1779,7 @@ fn tracking_note(
             remembered.join(", ")
         ));
     }
+    parts.push(incomparable_text(input));
     parts.push(left_out_text(input));
     parts.concat()
 }
@@ -1646,15 +1800,35 @@ fn worst_error(
         .reduce(f64::max)
 }
 
-/// Judges the tracking gate, in this order: no live returns; unreadable; no usable tracking run
-/// (the reason is the note); every stretch of at least `MIN_TRACKING_SESSIONS` pairs is judged and
-/// any out of band fails the gate, whatever the staleness or the newest stretch's length, and so
-/// does any stretch remembered from an older usable run (see
-/// [`TrackingInput::earlier_failures`]); a run more than `MAX_TRACKING_LAG_SESSIONS` equity rows
-/// behind is not evaluated; a newest stretch under the floor is not evaluated; otherwise the gate
-/// passes. The value is the worst tracking error among the judged stretches and the remembered
+/// The tracking gate's `fail` verdict: the worst tracking error among the judged stretches and the
+/// remembered failures, and the note (see [`tracking_note`]).
+fn tracking_failed(
+    input: &TrackingInput,
+    newest: Option<&TrackingStretch>,
+    newest_t: Option<Option<tracking::Tracking>>,
+    judged_earlier: &[(&TrackingStretch, Option<tracking::Tracking>)],
+    gates: &Gates,
+) -> GateResult {
+    let worst = worst_error(newest_t, judged_earlier, &input.earlier_failures);
+    let note = tracking_note(input, newest, newest_t, judged_earlier, gates);
+    judged(
+        "tracking",
+        false,
+        worst,
+        Some(gates.tracking_error_max),
+        note,
+    )
+}
+
+/// Judges the tracking gate, in this order: no live returns; a remembered failure (see
+/// [`TrackingInput::earlier_failures`]) fails the gate, whatever the newest run's state; unreadable;
+/// no usable tracking run (the reason is the note); every stretch of at least
+/// `MIN_TRACKING_SESSIONS` pairs is judged and any out of band fails the gate, whatever the
+/// staleness or the newest stretch's length; a run more than `MAX_TRACKING_LAG_SESSIONS` equity
+/// rows behind is not evaluated; a newest stretch under the floor is not evaluated; otherwise the
+/// gate passes. The value is the worst tracking error among the judged stretches and the remembered
 /// failures. The note names the newest stretch, each earlier judged stretch and each remembered
-/// failure.
+/// failure, and says why the newest run could not be compared when it could not.
 fn tracking_gate(inputs: &ReportInputs) -> GateResult {
     const NAME: &str = "tracking";
     let gates = &inputs.gates;
@@ -1662,6 +1836,23 @@ fn tracking_gate(inputs: &ReportInputs) -> GateResult {
     let Some(input) = inputs.live.as_ref() else {
         return undecided(NAME, None, Some(max_error), "no live returns yet");
     };
+    let ppy = gates.periods_per_year;
+    let (newest, earlier) = match input.stretches.split_last() {
+        Some((newest, earlier)) => (Some(newest), earlier),
+        None => (None, [].as_slice()),
+    };
+    let newest_t = newest.and_then(|stretch| judge_stretch(stretch, ppy));
+    let judged_earlier: Vec<(&TrackingStretch, Option<tracking::Tracking>)> = earlier
+        .iter()
+        .filter_map(|stretch| judge_stretch(stretch, ppy).map(|t| (stretch, t)))
+        .collect();
+    let newest_out = matches!(newest_t, Some(Some(t)) if out_of_band(&t, gates));
+    let earlier_out = judged_earlier
+        .iter()
+        .any(|(_, t)| matches!(t, Some(t) if out_of_band(t, gates)));
+    if !input.earlier_failures.is_empty() {
+        return tracking_failed(input, newest, newest_t, &judged_earlier, gates);
+    }
     if input.unreadable {
         return undecided(
             NAME,
@@ -1678,24 +1869,8 @@ fn tracking_gate(inputs: &ReportInputs) -> GateResult {
             &format!("{why}; make a tracking run from a clean build with the candidate's inputs"),
         );
     }
-    let ppy = gates.periods_per_year;
-    let (newest, earlier) = match input.stretches.split_last() {
-        Some((newest, earlier)) => (Some(newest), earlier),
-        None => (None, [].as_slice()),
-    };
-    let newest_t = newest.and_then(|stretch| judge_stretch(stretch, ppy));
-    let judged_earlier: Vec<(&TrackingStretch, Option<tracking::Tracking>)> = earlier
-        .iter()
-        .filter_map(|stretch| judge_stretch(stretch, ppy).map(|t| (stretch, t)))
-        .collect();
-    let newest_out = matches!(newest_t, Some(Some(t)) if out_of_band(&t, gates));
-    let earlier_out = judged_earlier
-        .iter()
-        .any(|(_, t)| matches!(t, Some(t) if out_of_band(t, gates)));
-    if newest_out || earlier_out || !input.earlier_failures.is_empty() {
-        let worst = worst_error(newest_t, &judged_earlier, &input.earlier_failures);
-        let note = tracking_note(input, newest, newest_t, &judged_earlier, gates);
-        return judged(NAME, false, worst, Some(max_error), note);
+    if newest_out || earlier_out {
+        return tracking_failed(input, newest, newest_t, &judged_earlier, gates);
     }
     if input.lag_sessions > MAX_TRACKING_LAG_SESSIONS {
         return undecided(
