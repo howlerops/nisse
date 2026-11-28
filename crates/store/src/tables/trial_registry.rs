@@ -72,9 +72,10 @@ pub async fn insert_live<C: GenericClient>(
     Ok(row.try_get(0)?)
 }
 
-/// The symbols of a `live` trial as stored, in their stored order. Empty when it has none or
-/// when `symbols` is not an array, and without any element that is JSON null: a malformed row must not stop the engine, which reads this
-/// on every run and would then register a fresh trial with its real symbols.
+/// The start and the symbols of a `live` trial. The symbols come in their stored order; they are
+/// empty when the trial has none or when `symbols` is not an array, and any element that is JSON
+/// null is left out. A malformed row must not stop the engine, which reads this on every run
+/// and would then register a fresh trial with its real symbols.
 const LIVE_RUN_COLUMNS: &str = "lower(t.data_range) AS start, \
      COALESCE(ARRAY(SELECT e.symbol \
                     FROM jsonb_array_elements_text( \

@@ -4582,12 +4582,11 @@ async fn a_universe_change_on_a_months_last_session_leaves_out_the_next_month_to
     let inputs = load_inputs(&client, v, gates()).await.unwrap();
     let input = inputs.live.as_ref().expect("a tracking input");
     let first = input.stretches.first().expect("a stretch").first;
-    assert!(
-        first >= day(60),
-        "paired from {first}: February must be left out"
-    );
-    // 31 January and the 28 days of February, then the usual skip to the first change.
-    assert!(input.leading_skipped >= 29, "{input:?}");
+    // 31 January and the 28 days of February are left out (29 rows). 1 March is then the row
+    // returns are measured from and 2 March the first change, which counts as one more skipped
+    // session: pairing starts on 3 March.
+    assert_eq!(input.leading_skipped, 30, "{input:?}");
+    assert_eq!(first, day(62));
 
     drop(client);
     db.drop_db().await.unwrap();
@@ -4917,6 +4916,47 @@ async fn a_tracking_run_with_another_start_date_is_unusable() {
     let gate = find(&build_report(&inputs), "tracking").clone();
     assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
     assert!(gate.note.contains("start date"), "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_start_date_missing_on_both_sides_is_not_the_same_start() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    // Neither result records its requested start (older rows). A missing value is never equal,
+    // so the tracking run is not the candidate's experiment.
+    let mut candidate = result_with_costs(json!(&wave_returns()[..22]), costs_a());
+    candidate.as_object_mut().unwrap().remove("requested_start");
+    let id = register(&client, v, TrialKind::Backtest, None).await;
+    trial_result::insert(&client, id, &candidate, UnixNanos::from(T))
+        .await
+        .unwrap();
+    let mut tracked = candidate.clone();
+    tracked["dirty_build"] = json!(false);
+    tracked["session_dates"] = json!(
+        days(&day_range(1, 22))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    );
+    let id = register(
+        &client,
+        v,
+        TrialKind::Backtest,
+        Some(json!({"tracking": true})),
+    )
+    .await;
+    trial_result::insert(&client, id, &tracked, UnixNanos::from(T))
+        .await
+        .unwrap();
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, Some(UNUSABLE_INPUTS));
 
     drop(client);
     db.drop_db().await.unwrap();

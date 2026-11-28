@@ -584,7 +584,8 @@ fn segments<'a>(
 /// have been registered on the month's last session after that session's rebalance had already
 /// been done on the old universe, in which case the engine holds the old positions for the whole
 /// of the next month. One row cannot tell that case from a change made earlier that day, so the
-/// later start is taken: it only delays the comparison.
+/// later start is taken. The month left out is never judged, so a divergence confined to it is
+/// not seen: a known limit.
 fn leave_out_first_month(rows: Vec<(NaiveDate, Decimal)>) -> (usize, Vec<(NaiveDate, Decimal)>) {
     let month_of = |day: NaiveDate| (day.year(), day.month());
     let in_month = |from: usize| {
