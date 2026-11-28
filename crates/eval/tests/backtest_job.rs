@@ -1861,6 +1861,7 @@ async fn a_real_holdout_look_is_judged_against_the_ordinary_run_it_extends() {
         version: ordinary.strategy_version_id,
         gates: Gates::load(&full.gates_path).unwrap(),
         lifetime_trials: 2,
+        selection_trials: 2,
         holdout_looks: 1,
         trials: vec![series(ordinary.trial_id), series(look.trial_id)],
         replay: (0, 0),
