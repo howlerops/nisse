@@ -57,6 +57,13 @@ before a late run adds noise to the comparison.
   exactly those of the engine's current run, and unless the engine has recorded at least one
   session's equity for the config; refused from a build with uncommitted changes
   (`--allow-dirty` does not apply to a tracking run);
+- **must be the code and the limits the engine ran.** The strategy config's hash covers the
+  parameters only, so a tracking run is refused unless the engine has recorded equity at
+  this exact commit, and unless the job's limits file is the one the engine last loaded.
+  Otherwise any commit that keeps the parameters could be run over the engine's days
+  without being counted. In practice: make the tracking run from the commit that is
+  deployed. Costs, starting cash and seed are not tied here; the gate ties them to the
+  candidate backtest;
 - **bounded by what the engine actually did.** The sessions kept are those from the first to
   the last `account_equity` row of the config (the `live` environment's rows if it has any,
   else paper's), and not before the current run started. A config that was switched off
@@ -122,7 +129,11 @@ session by session up to the earlier of the last equity row and the last trackin
   flat series a few days long would otherwise pass.
 - **A clean build.** A tracking run made from a build with uncommitted changes
   (`--allow-dirty`) is never used.
-- **Known limits.** A new candidate backtest with other inputs (costs, seed) makes earlier
+- **Known limits.** An earlier run of the engine (before a change of universe) can only be
+  judged by tracking runs made while it was the current run: its sessions after the last
+  such run are never compared, and a run whose symbols differ from the candidate's is not
+  judged at all. An account whose equity reaches zero makes a stretch uncomputable
+  (`not_evaluated`), not `fail`. A new candidate backtest with other inputs (costs, seed) makes earlier
   tracking runs unusable, failed ones included; that costs a selecting trial and changes
   the candidate every other gate judges. Staleness is counted in equity rows, so an engine
   that has stopped writing equity is not seen as stale: read the last session date in the

@@ -29,14 +29,6 @@ use serde_json::{Map, Number, Value, json};
 
 use crate::{EvalError, gates::Gates};
 
-/// The environment whose account equity a tracking run's window is read from first. Paper is read
-/// only when it has no live rows. The gate report reads the same series the same way.
-const LIVE_ENVIRONMENT: &str = "live";
-
-/// The environment a tracking run's window falls back to when the live environment has no rows.
-/// The gate report reads the same series the same way.
-const PAPER_ENVIRONMENT: &str = "paper";
-
 /// Top-level fields a job file may hold. Anything else is an error.
 const JOB_FIELDS: [&str; 10] = [
     "limits_path",
@@ -329,6 +321,7 @@ pub async fn run_backtest_job(
                 data: (data_start, data_end),
                 last_session,
                 symbols: &job.symbols,
+                limits_hash: &limits_hash,
             },
             options,
             gates.holdout_max_looks,
@@ -347,6 +340,7 @@ pub async fn run_backtest_job(
                 data: (data_start, data_end),
                 last_session,
                 symbols: &job.symbols,
+                limits_hash: &limits_hash,
             },
             options,
             gates.holdout_max_looks,
@@ -441,6 +435,8 @@ struct RunSpan<'a> {
     last_session: UnixNanos,
     /// The job's symbols, in the order given.
     symbols: &'a [String],
+    /// The hash of the job's limits file.
+    limits_hash: &'a str,
 }
 
 /// The sessions a tracking run keeps: the UTC dates `first` to `last`, both inclusive.
@@ -479,8 +475,12 @@ async fn register_trial(
     }
     let strategy_version_id = store.ensure_strategy_version(version).await?;
     let tracking = if options.tracking {
+        // The same series the gate report reads, and the engine's runs in its environment.
+        let (environment, equity) =
+            account_equity::preferred(store.client(), strategy_version_id).await?;
         let Some(run) =
-            trial_registry::latest_live(store.client(), strategy_version_id, None).await?
+            trial_registry::latest_live(store.client(), strategy_version_id, Some(environment))
+                .await?
         else {
             return Err(EvalError::InvalidJob(
                 "a tracking run needs a strategy config the engine has traded: no live trial is registered for it"
@@ -509,12 +509,6 @@ async fn register_trial(
         }
         // The window is the engine's recorded equity, not the bars: a config switched off months
         // ago has no equity after its last session, so its later returns are never shown.
-        let mut equity =
-            account_equity::daily(store.client(), strategy_version_id, LIVE_ENVIRONMENT).await?;
-        if equity.is_empty() {
-            equity = account_equity::daily(store.client(), strategy_version_id, PAPER_ENVIRONMENT)
-                .await?;
-        }
         let (Some(&(first_row, _)), Some(&(last_row, _))) = (equity.first(), equity.last()) else {
             return Err(EvalError::InvalidJob(
                 "a tracking run needs at least one session of recorded equity for this config: the engine has recorded none"
@@ -529,6 +523,28 @@ async fn register_trial(
             return Err(EvalError::InvalidJob(
                 "a tracking run needs recorded equity since the engine's current run started"
                     .to_owned(),
+            ));
+        }
+        if utc_date(span.last_session) < window.first {
+            return Err(EvalError::InvalidJob(
+                "a tracking run must reach the first recorded session: the bars end before it"
+                    .to_owned(),
+            ));
+        }
+        // The model compared with the engine must be the code and the limits the engine ran.
+        // Without this, any commit that keeps the strategy's parameters could be run over the
+        // engine's days, uncounted: a look at the holdout period for code that was never traded.
+        if !account_equity::recorded_by_build(store.client(), strategy_version_id).await? {
+            return Err(EvalError::InvalidJob(format!(
+                "a tracking run must be made from a build the engine has run for this config: \
+                 the engine has recorded no session at commit {GIT_SHA}"
+            )));
+        }
+        if let Some(engine_limits) = store.latest_limits_hash().await?
+            && engine_limits != span.limits_hash
+        {
+            return Err(EvalError::InvalidJob(
+                "a tracking run must use the limits file the engine last loaded".to_owned(),
             ));
         }
         Some(window)

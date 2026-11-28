@@ -48,13 +48,6 @@ pub const MIN_HOLDOUT_SESSIONS: u64 = 60;
 /// counted.
 pub const MIN_BASELINE_SESSIONS: usize = 252;
 
-/// The environment whose account equity the tracking gate reads first. Paper is read only when
-/// it has no live rows.
-const LIVE_ENVIRONMENT: &str = "live";
-
-/// The environment the tracking gate falls back to when the live environment has no equity rows.
-const PAPER_ENVIRONMENT: &str = "paper";
-
 /// Fewest paired sessions the tracking gate judges. Two flat series a few days long would
 /// otherwise pass.
 pub const MIN_TRACKING_SESSIONS: usize = 20;
@@ -475,15 +468,7 @@ pub async fn load_inputs<C: GenericClient>(
     let (failed, scored) = scoring::replay_failures(client, version).await?;
     let breaches = scoring::risk_breaches(client, version, GATE_RULES).await?;
     let sent = scoring::sent_orders(client, version).await?;
-    let (environment, equity) = {
-        let live = account_equity::daily(client, version, LIVE_ENVIRONMENT).await?;
-        if live.is_empty() {
-            let paper = account_equity::daily(client, version, PAPER_ENVIRONMENT).await?;
-            (PAPER_ENVIRONMENT, paper)
-        } else {
-            (LIVE_ENVIRONMENT, live)
-        }
-    };
+    let (environment, equity) = account_equity::preferred(client, version).await?;
     let engine_runs = trial_registry::live_runs(client, version, Some(environment)).await?;
     let pieces = segments(&engine_runs, &equity)?;
     let runs: Vec<TrackingRun> = scoring::tracking_results(client, version)
