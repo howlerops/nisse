@@ -80,7 +80,7 @@ The exit criterion is two consecutive weeks with none.
 - Sessions run, rebalances, orders sent, fills, orders blocked by the gate (and by which rule).
 - Tracking: session close records the account's equity each day. At the end, run one
   tracking run of the same strategy config over bars that reach the last session
-  (`nisse-backtest <job.json> --tracking`; it uses one trial of the lifetime budget and is
+  (`nisse-backtest <job.json> --tracking`; it is registered as a trial but does not count toward the trial budget, and is
   not a holdout look), then `nisse-gate-report`: quote the `tracking` gate's line. Two weeks
   is a short sample: with fewer than 20 compared sessions the gate says `not_evaluated`,
   which is the expected answer after two weeks. A session close that was missed leaves a gap

@@ -298,10 +298,16 @@ pub async fn session_close<M: Market, B: Broker, C: Clock>(
     )
     .await?;
 
-    if !matches!(
-        store.step_status(&run_key, EQUITY_STEP).await?,
-        Some((StepStatus::Done, _))
-    ) {
+    // A failed read of the step's status is not fatal either: the write is then tried, and a
+    // second row for the session is harmless (the newest row of a session is its equity).
+    let already_recorded = match store.step_status(&run_key, EQUITY_STEP).await {
+        Ok(status) => matches!(status, Some((StepStatus::Done, _))),
+        Err(err) => {
+            tracing::error!(run_key, error = %err, "could not read the equity step's status");
+            false
+        }
+    };
+    if !already_recorded {
         // Not fatal: the step is recorded `failed` by `step`, and the next run of this session
         // retries it (only a `done` equity step is skipped).
         let recorded = step(

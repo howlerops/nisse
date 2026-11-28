@@ -8,7 +8,7 @@ None of this enables live trading: the engine still runs against paper only.
 | Question | Decision |
 |---|---|
 | Where live daily returns come from | A new append-only table, `account_equity`: session-close writes the broker's account equity once per session |
-| The backtest the tracking gate compares with | Its own kind of run, a **tracking run**: allowed only for a strategy config the engine has traded, registers a trial (it counts toward the lifetime budget), is not a holdout look, and is never shown to research agents |
+| The backtest the tracking gate compares with | Its own kind of run, a **tracking run**: allowed only for a strategy config the engine has traded, registers a trial (kept on record, not counted toward the budget: see the fourth row), is not a holdout look, and is never shown to research agents |
 | Whether the paper engine registers a trial | Yes: one `live`-kind trial per strategy config, environment and universe, before the engine first acts on it |
 | What counts toward the trial budget and the deflated Sharpe | Only runs that can select a strategy: ordinary and holdout backtests, and shadow runs. Tracking runs and the engine's `live` trials are registered and kept (the record never resets) but are not counted: they judge a config that is already running and choose nothing. Otherwise routine tracking checks would use up the budget of 100 and weaken the Sharpe gate |
 | Orders only through the risk gate | A test that reads the source and fails when a new non-test use of the order-sending functions appears (`crates/app/tests/order_path.rs`). It is a tripwire for honest mistakes, not a proof: the functions stay public for the engine's integration tests, and a determined change could still route around a text search. Review of every change to a sensitive path remains the control. |
@@ -84,7 +84,10 @@ environment's if it has any rows, else paper's), from the day the engine's curre
 started, and the newest **usable** tracking run: made from a clean build, with the symbols
 of the engine's current run and the same inputs as the candidate backtest. A newer run that
 is not usable does not replace an older one that is, so a failed comparison cannot be set
-aside by making a run that will not be judged. The live return
+aside by making a run that will not be judged. The newest usable run decides `pass` and
+`not_evaluated`; a **failure is remembered across runs**: every usable run is paired and
+judged, and a stretch out of band in any of them fails the gate. A shorter, newer tracking
+run therefore cannot replace one that failed. The live return
 of a session is `equity / previous session's equity - 1`. The two series are compared
 session by session up to the earlier of the last equity row and the last tracking session.
 
@@ -110,7 +113,14 @@ session by session up to the earlier of the last equity row and the last trackin
   flat series a few days long would otherwise pass.
 - **A clean build.** A tracking run made from a build with uncommitted changes
   (`--allow-dirty`) is never used.
-- **Known limit: the risk limits are not tied.** The engine's limits file can change while
+- **Known limits.** A new candidate backtest with other inputs (costs, seed) makes earlier
+  tracking runs unusable, failed ones included; that costs a selecting trial and changes
+  the candidate every other gate judges. Staleness is counted in equity rows, so an engine
+  that has stopped writing equity is not seen as stale: read the last session date in the
+  gate's note. Switching the engine to another strategy config and back, with the same
+  symbols, continues the old run: the first sessions after the return still hold the other
+  config's positions and can fail the gate.
+- **The risk limits are not tied.** The engine's limits file can change while
   it runs; the gate ties the tracking run to the candidate backtest's limits, not to what
   the engine had loaded on each day.
 - **Not stale.** More than 5 equity rows after the tracking run's last session:
