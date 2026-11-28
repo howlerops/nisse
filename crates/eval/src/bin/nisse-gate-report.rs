@@ -1,7 +1,7 @@
 //! `nisse-gate-report`: the promotion gate report for one strategy version.
 //!
 //! This report promotes nothing; a person reads it. It writes the verdicts as `eval_score`
-//! rows (`gate-v1`) and prints the report as JSON.
+//! rows (`gate-v2`) and prints the report as JSON.
 //!
 //! Usage: `nisse-gate-report <strategy_version_id> <gates.json>`. Reads `DATABASE_URL`, which
 //! is never printed (it may hold a password). Exit codes: 0 when every gate passes, 1 when a
