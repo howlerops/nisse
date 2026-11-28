@@ -10,10 +10,13 @@ use std::future::Future;
 
 use chrono::{DateTime, Days, NaiveDate};
 use nisse_core::nautilus::UnixNanos;
-use nisse_core::{Broker, Clock, MarketCalendar, Session};
+use nisse_core::{Broker, Clock, MarketCalendar, Session, StrategyVersionId};
 use nisse_engine::{EngineError, RebalanceReport, SyncReport};
 use nisse_risk::DrawdownMode;
-use nisse_store::{Store, StoreWriter, tables::engine_step::StepStatus};
+use nisse_store::{
+    Store, StoreWriter,
+    tables::{account_equity, engine_step::StepStatus, trial_registry},
+};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
@@ -42,6 +45,12 @@ pub const TICK_ATTEMPT_STEP: &str = "rebalance";
 const INGEST_STEP: &str = "ingest";
 const RECONCILE_STEP: &str = "reconcile";
 const OBSERVE_STEP: &str = "observe";
+/// The step recording the session's account equity. Once `done` for a run it is skipped; a
+/// `failed` one is tried again by the next run of the same session. The write is bookkeeping for
+/// the tracking gate, so a failure is logged and does not stop the run: the rebalance and the
+/// heartbeat still happen. The engine's `live` trial is registered by [`ensure_live_trial`],
+/// before the run acts, and that one is fatal. See `docs/phases/phase-9a.md`.
+const EQUITY_STEP: &str = "equity";
 const REBALANCE_STEP: &str = "rebalance";
 
 /// Nanoseconds in a second.
@@ -94,8 +103,8 @@ pub enum SessionCloseOutcome {
 }
 
 /// Runs one `tick`. Order: enforce the kill switch → verify the signature → lock → restore →
-/// reconcile → observe → (re-read the switch) → rebalance if the market is open and one is
-/// owed → finish. The kill switch is enforced first, from the store and the broker alone, so
+/// register the engine's trial (if it has none) → reconcile → observe → (re-read the switch) →
+/// rebalance if the market is open and one is owed → finish. The kill switch is enforced first, from the store and the broker alone, so
 /// it holds whatever the deployment or the engine's state. Any error returns before the
 /// heartbeat.
 pub async fn tick<M: Market, B: Broker, C: Clock>(
@@ -117,7 +126,12 @@ pub async fn tick<M: Market, B: Broker, C: Clock>(
     verify_from_env(config)?;
     let now = clock.now();
     take_engine_lock(store).await?;
-    let Restored { mut trader, .. } = restore(config, store, sink.clone(), broker, clock).await?;
+    let Restored {
+        mut trader,
+        strategy_version_id,
+        ..
+    } = restore(config, store, sink.clone(), broker, clock).await?;
+    ensure_live_trial(store, strategy_version_id, config, now).await?;
 
     let fills = reconcile_pass(&mut trader).await?.fills.len();
     let observed = observe_pass(&mut trader, store, now).await?;
@@ -184,8 +198,11 @@ pub async fn tick<M: Market, B: Broker, C: Clock>(
 /// `MAX_CLOSE_AGE_NANOS` before now. See `docs/phases/phase-6.md`, "session-close".
 ///
 /// Order: enforce the kill switch → verify the signature → lock → ingest → restore →
-/// reconcile → observe → (re-read the switch) → rebalance on a month end or when one is owed
-/// → finish. The kill switch is enforced first, as in [`tick`].
+/// register the engine's trial (if it has none) → reconcile → observe → record equity →
+/// (re-read the switch) → rebalance on a month end or when one is owed → finish. The kill switch is enforced first, as in [`tick`].
+/// The equity write is not fatal: a failure is recorded as a `failed` step and logged, and the run
+/// goes on to the rebalance and the heartbeat. The trial registration ([`ensure_live_trial`]) is
+/// fatal: it runs before the engine acts.
 pub async fn session_close<M: Market, B: Broker, C: Clock>(
     config: &EngineConfig,
     market: &M,
@@ -244,7 +261,12 @@ pub async fn session_close<M: Market, B: Broker, C: Clock>(
     )
     .await?;
 
-    let Restored { mut trader, .. } = restore(config, store, sink.clone(), broker, clock).await?;
+    let Restored {
+        mut trader,
+        strategy_version_id,
+        ..
+    } = restore(config, store, sink.clone(), broker, clock).await?;
+    ensure_live_trial(store, strategy_version_id, config, now).await?;
 
     let reconciled = step(
         store,
@@ -276,6 +298,43 @@ pub async fn session_close<M: Market, B: Broker, C: Clock>(
     )
     .await?;
 
+    // A failed read of the step's status is not fatal either: the write is then tried, and a
+    // second row for the session is harmless (the newest row of a session is its equity).
+    let already_recorded = match store.step_status(&run_key, EQUITY_STEP).await {
+        Ok(status) => matches!(status, Some((StepStatus::Done, _))),
+        Err(err) => {
+            tracing::error!(run_key, error = %err, "could not read the equity step's status");
+            false
+        }
+    };
+    if !already_recorded {
+        // Not fatal: the step is recorded `failed` by `step`, and the next run of this session
+        // retries it (only a `done` equity step is skipped).
+        let recorded = step(
+            store,
+            &run_key,
+            EQUITY_STEP,
+            now,
+            equity_pass(
+                store,
+                strategy_version_id,
+                config.environment,
+                session.date,
+                observed.equity,
+                now,
+            ),
+            |()| json!({"equity": observed.equity.to_string()}),
+        )
+        .await;
+        if let Err(err) = recorded {
+            tracing::error!(
+                run_key,
+                error = %err,
+                "could not record the session's account equity; the tracking gate will report a gap unless a later run succeeds"
+            );
+        }
+    }
+
     let rebalance = rebalance_step(
         &mut trader,
         store,
@@ -295,6 +354,49 @@ pub async fn session_close<M: Market, B: Broker, C: Clock>(
         mode_change: observed.mode_change,
         rebalance,
     })
+}
+
+/// Registers the engine's trial for this strategy config and environment, before the run does
+/// anything: when it has none, and again when the symbols it trades differ from those of its
+/// newest trial (a changed universe is a new run: the equity series before it does not belong
+/// to what is traded now). See `docs/phases/phase-9a.md`.
+async fn ensure_live_trial(
+    store: &Store,
+    version: StrategyVersionId,
+    config: &EngineConfig,
+    now: UnixNanos,
+) -> Result<(), AppError> {
+    let client = store.client();
+    let mut symbols: Vec<String> = config.symbols.iter().map(ToString::to_string).collect();
+    symbols.sort_unstable();
+    let current = trial_registry::latest_live(client, version, Some(config.environment)).await?;
+    if current.is_none_or(|run| run.symbols != symbols) {
+        trial_registry::insert_live(client, version, config.environment, &symbols, now, now)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Records the session's account equity for this strategy config and environment. The trial is
+/// registered by [`ensure_live_trial`], not here.
+async fn equity_pass(
+    store: &Store,
+    version: StrategyVersionId,
+    environment: &str,
+    session_date: NaiveDate,
+    equity: Decimal,
+    now: UnixNanos,
+) -> Result<(), AppError> {
+    account_equity::insert(
+        store.client(),
+        version,
+        environment,
+        session_date,
+        equity,
+        now,
+    )
+    .await?;
+    Ok(())
 }
 
 /// The rebalance step of a session-close run: skipped when already `done`, recorded `done`

@@ -160,7 +160,7 @@ intervals for the annualised Sharpe and Sortino and for the expectancy, the Shar
 purged fold, and `haircut_sharpe = (1 − sharpe_haircut) × annualised
 backtest Sharpe` (floored at 0), which is the figure the limits file's `haircut_sharpe` may
 not exceed; and how the candidate was run (costs, requested range, symbols, dirty build). It is printed as JSON and written as `eval_score` rows (`subject_type`
-`strategy_version`, one per gate value, `eval_version` `gate-v1`). The Sharpe by regime is not in the report yet: stored return series carry no
+`strategy_version`, one per gate value, `eval_version` `gate-v2` since Phase 9a; it was `gate-v1` while the gates counted every registered trial). The Sharpe by regime is not in the report yet: stored return series carry no
 session dates to line up with the benchmark (`outcome::regime` itself is built and tested).
 Exit codes: 0 all pass, 1 a gate failed, 3 none failed but some not evaluated, 4 the report
 could not be produced.

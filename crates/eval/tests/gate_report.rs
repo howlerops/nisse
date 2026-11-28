@@ -5,17 +5,20 @@
 
 use std::path::Path;
 
+use chrono::NaiveDate;
 use nisse_core::nautilus::UnixNanos;
 use nisse_core::{StrategyVersionId, Trial, TrialKind};
 use nisse_eval::gate_report::{
-    EVAL_VERSION, GateReport, GateResult, GateStatus, ReportInputs, TrialSeries, build_report,
-    load_inputs, store_report,
+    EVAL_VERSION, GateReport, GateResult, GateStatus, ReportInputs, TrackingFailure, TrackingInput,
+    TrackingPairing, TrackingStretch, TrialSeries, build_report, load_inputs, pair_tracking,
+    store_report,
 };
 use nisse_eval::gates::Gates;
 use nisse_eval::stats::{dsr, moments, pbo};
 use nisse_store::tables::scoring::TrialWithResult;
-use nisse_store::tables::{trial_registry, trial_result};
+use nisse_store::tables::{account_equity, trial_registry, trial_result};
 use nisse_store::testing::ScratchDb;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
@@ -126,10 +129,12 @@ fn expected_pbo(cand: &[f64], alts: &[Vec<f64>]) -> Option<f64> {
     pbo::pbo(&matrix)
 }
 
+/// Inputs whose registered and selecting trial counts are both `lifetime` (every trial selects).
 fn inputs(version: i64, trials: Vec<TrialSeries>, lifetime: u64) -> ReportInputs {
     ReportInputs {
         version: StrategyVersionId(version),
         gates: gates(),
+        selection_trials: lifetime,
         lifetime_trials: lifetime,
         holdout_looks: 0,
         trials,
@@ -346,6 +351,42 @@ fn more_than_the_trial_budget_fails_the_budget_gate() {
 }
 
 #[test]
+fn the_budget_counts_selecting_trials_only() {
+    let mut i = inputs(1, vec![], 500);
+    i.selection_trials = 100;
+    let report = build_report(&i);
+    let gate = find(&report, "trial_budget");
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert_eq!(
+        gate.note,
+        "100 selecting trials against a budget of 100 (500 registered in all)"
+    );
+
+    i.selection_trials = 101;
+    assert_eq!(status(&build_report(&i), "trial_budget"), GateStatus::Fail);
+}
+
+#[test]
+fn the_deflated_sharpe_uses_the_selection_count() {
+    let r = drift(500, 0.001, 0.010);
+    let other = drift(500, 0.0005, 0.010);
+    let trials = vec![
+        series(1, 2, false, other.clone()),
+        series(2, 1, false, r.clone()),
+    ];
+    let mut i = inputs(1, trials, 2);
+    let base = find(&build_report(&i), "deflated_sharpe").clone();
+    i.lifetime_trials = 50;
+    let raised = find(&build_report(&i), "deflated_sharpe").clone();
+    assert_eq!(base.value, raised.value);
+    let sharpes = [
+        moments::sharpe(&other).unwrap(),
+        moments::sharpe(&r).unwrap(),
+    ];
+    assert_eq!(base.value, dsr::deflated_sharpe(&r, &sharpes, 2));
+}
+
+#[test]
 fn a_candidate_that_cannot_be_used_leaves_the_statistics_not_evaluated() {
     let candidate = TrialSeries {
         returns: None,
@@ -473,7 +514,7 @@ fn deflated_sharpe_needs_usable_sharpes_for_half_the_lifetime_trials() {
     assert_eq!(gate.status, GateStatus::NotEvaluated);
     assert!(
         gate.note
-            .contains("fewer than half the lifetime trials have a usable Sharpe: 2 of 100"),
+            .contains("fewer than half the selecting trials have a usable Sharpe: 2 of 100"),
         "{}",
         gate.note
     );
@@ -2143,6 +2184,50 @@ fn risk_breaches_must_be_zero_and_need_a_sent_order() {
 
 // ---- tracking -------------------------------------------------------------------------------
 
+/// A stretch of paired sessions from day `first` on, one session per return.
+fn stretch(first: u32, live: Vec<f64>, backtest: Vec<f64>) -> TrackingStretch {
+    let last = first + u32::try_from(live.len()).unwrap() - 1;
+    TrackingStretch {
+        first: day(first),
+        last: day(last),
+        live,
+        backtest,
+    }
+}
+
+/// A tracking input that passes every check but the sessions: paper equity, a usable tracking run,
+/// no gap, no lag, nothing skipped at the start. The sessions are one
+/// stretch from day 1 (none when `live` is empty).
+fn tracking_input(live: Vec<f64>, backtest: Vec<f64>) -> TrackingInput {
+    let stretches = if live.is_empty() {
+        Vec::new()
+    } else {
+        vec![stretch(1, live, backtest)]
+    };
+    TrackingInput {
+        environment: "paper",
+        stretches,
+        gaps: Vec::new(),
+        leading_skipped: 0,
+        lag_sessions: 0,
+        unusable: None,
+        unreadable: false,
+        earlier_failures: Vec::new(),
+    }
+}
+
+/// `input` with its stretches replaced by `stretches`.
+fn with_stretches(input: TrackingInput, stretches: Vec<TrackingStretch>) -> TrackingInput {
+    TrackingInput { stretches, ..input }
+}
+
+/// The tracking gate of a version whose candidate is `cand` and whose tracking input is `input`.
+fn tracking_gate_of(cand: &[f64], input: TrackingInput) -> GateResult {
+    let mut i = inputs(1, vec![series(1, 1, false, cand.to_vec())], 1);
+    i.live = Some(input);
+    find(&build_report(&i), "tracking").clone()
+}
+
 #[test]
 fn tracking_is_not_evaluated_without_live_returns_and_judged_with_them() {
     let r = drift(500, 0.001, 0.010);
@@ -2152,21 +2237,1328 @@ fn tracking_is_not_evaluated_without_live_returns_and_judged_with_them() {
         GateStatus::NotEvaluated
     );
 
-    i.live = Some((r.clone(), r.clone()));
+    i.live = Some(tracking_input(r.clone(), r.clone()));
     let report = build_report(&i);
     let gate = find(&report, "tracking");
     assert_eq!(gate.status, GateStatus::Pass);
     assert!(gate.value.unwrap().abs() < 1e-12);
 
     // Live returns alternate out of phase with the backtest: a large, steady gap.
-    i.live = Some((drift(500, 0.01, -0.010), r.clone()));
+    i.live = Some(tracking_input(drift(500, 0.01, -0.010), r.clone()));
     assert_eq!(status(&build_report(&i), "tracking"), GateStatus::Fail);
 
-    i.live = Some((r[..499].to_vec(), r));
+    i.live = Some(tracking_input(r[..19].to_vec(), r[..19].to_vec()));
     assert_eq!(
         status(&build_report(&i), "tracking"),
         GateStatus::NotEvaluated
     );
+}
+
+#[test]
+fn fewer_than_twenty_paired_sessions_are_not_evaluated_and_the_count_is_named() {
+    let r = drift(19, 0.001, 0.010);
+    let gate = tracking_gate_of(&r, tracking_input(r.clone(), r.clone()));
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("19 paired sessions"), "{}", gate.note);
+    assert!(gate.note.contains("at least 20"), "{}", gate.note);
+}
+
+#[test]
+fn exactly_twenty_identical_sessions_pass_and_the_note_names_them() {
+    let r = drift(20, 0.001, 0.010);
+    let input = with_stretches(
+        tracking_input(r.clone(), r.clone()),
+        vec![stretch(5, r.clone(), r.clone())],
+    );
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    for text in ["paper", "2026-01-05", "2026-01-24", "20 sessions"] {
+        assert!(gate.note.contains(text), "{} lacks {text}", gate.note);
+    }
+}
+
+#[test]
+fn a_tracking_run_lagging_six_equity_rows_is_not_evaluated() {
+    let r = drift(30, 0.001, 0.010);
+    let input = TrackingInput {
+        lag_sessions: 6,
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("6 sessions older"), "{}", gate.note);
+    assert!(
+        gate.note.contains("make a new tracking run"),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn a_tracking_run_lagging_five_equity_rows_is_judged() {
+    let r = drift(30, 0.001, 0.010);
+    let input = TrackingInput {
+        lag_sessions: 5,
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+}
+
+#[test]
+fn a_tracking_run_with_other_inputs_than_the_candidate_is_not_evaluated() {
+    let r = drift(30, 0.001, 0.010);
+    let input = TrackingInput {
+        unusable: Some(UNUSABLE_INPUTS),
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(
+        gate.note.contains("does not have the same inputs"),
+        "{}",
+        gate.note
+    );
+}
+
+/// The three texts of `TrackingInput::unusable`, as the gate reports them.
+const UNUSABLE_DIRTY: &str =
+    "the newest tracking run was made from a build with uncommitted changes";
+const UNUSABLE_INPUTS: &str = "the newest tracking run does not have the same inputs as the candidate backtest (costs, symbols, limits, starting cash, seed, start date)";
+const UNUSABLE_SYMBOLS: &str =
+    "the newest tracking run does not have the symbols the engine trades";
+
+#[test]
+fn an_unusable_newest_run_is_not_evaluated_with_its_reason() {
+    let r = drift(30, 0.001, 0.010);
+    for why in [UNUSABLE_DIRTY, UNUSABLE_INPUTS, UNUSABLE_SYMBOLS] {
+        let input = TrackingInput {
+            unusable: Some(why),
+            ..tracking_input(Vec::new(), Vec::new())
+        };
+        let gate = tracking_gate_of(&r, input);
+        assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+        assert_eq!(
+            gate.note,
+            format!("{why}; make a tracking run from a clean build with the candidate's inputs")
+        );
+    }
+}
+
+#[test]
+fn a_failed_earlier_stretch_fails_even_when_the_newest_is_short() {
+    let r = drift(5, 0.001, 0.010);
+    let input = with_stretches(
+        tracking_input(r.clone(), r.clone()),
+        vec![
+            stretch(1, drift(25, 0.01, -0.010), drift(25, 0.001, 0.010)),
+            stretch(30, r.clone(), r.clone()),
+        ],
+    );
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note.contains("an earlier stretch is out of band"),
+        "{}",
+        gate.note
+    );
+    assert!(
+        gate.note.contains("(2026-01-01 to 2026-01-25, 25 sessions"),
+        "{}",
+        gate.note
+    );
+    assert!(gate.note.contains("5 sessions"), "{}", gate.note);
+}
+
+#[test]
+fn a_failed_stretch_fails_even_when_the_run_is_stale() {
+    let r = drift(20, 0.001, 0.010);
+    let input = TrackingInput {
+        lag_sessions: 6,
+        ..with_stretches(
+            tracking_input(r.clone(), r.clone()),
+            vec![stretch(1, drift(20, 0.01, -0.010), drift(20, 0.001, 0.010))],
+        )
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(!gate.note.contains("older"), "{}", gate.note);
+}
+
+#[test]
+fn a_stale_run_with_nothing_failed_is_not_evaluated() {
+    let r = drift(20, 0.001, 0.010);
+    let input = TrackingInput {
+        lag_sessions: 6,
+        ..with_stretches(
+            tracking_input(r.clone(), r.clone()),
+            vec![stretch(1, r.clone(), r.clone())],
+        )
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("6 sessions older"), "{}", gate.note);
+}
+
+#[test]
+fn an_unreadable_tracking_result_is_not_evaluated() {
+    let r = drift(30, 0.001, 0.010);
+    let input = TrackingInput {
+        unreadable: true,
+        ..tracking_input(Vec::new(), Vec::new())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("the tracking run's result is incomplete or malformed"),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn a_gap_with_twenty_sessions_after_it_is_judged_and_the_note_names_it() {
+    // Edited: the gap is now a list of gaps, and the note names each one.
+    let r = drift(25, 0.001, 0.010);
+    let input = TrackingInput {
+        gaps: vec![day(7)],
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(
+        gate.note
+            .ends_with("; no equity and tracking pair for 2026-01-07"),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn a_gap_leaving_fewer_than_twenty_sessions_names_the_gap() {
+    // Edited: the note names the gap after the count, as the shared suffix.
+    let r = drift(19, 0.001, 0.010);
+    let input = TrackingInput {
+        gaps: vec![day(7)],
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("19 paired sessions"), "{}", gate.note);
+    assert!(
+        gate.note.ends_with(
+            "19 paired sessions since 2026-01-01; at least 20 are needed; no equity and tracking pair for 2026-01-07"
+        ),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn twenty_sessions_with_a_large_divergence_fail() {
+    let r = drift(20, 0.001, 0.010);
+    let live = drift(20, 0.01, -0.010);
+    let gate = tracking_gate_of(&r, tracking_input(live, r.clone()));
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+}
+
+#[test]
+fn the_checks_are_ordered_unreadable_before_experiment_before_lag_before_floor() {
+    let r = drift(3, 0.001, 0.010);
+    let all_bad = TrackingInput {
+        unreadable: true,
+        unusable: Some(UNUSABLE_INPUTS),
+        lag_sessions: 9,
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, all_bad);
+    assert!(
+        gate.note.contains("incomplete or malformed"),
+        "{}",
+        gate.note
+    );
+
+    let not_same = TrackingInput {
+        unusable: Some(UNUSABLE_INPUTS),
+        lag_sessions: 9,
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, not_same);
+    assert!(gate.note.contains("same inputs"), "{}", gate.note);
+
+    let stale = TrackingInput {
+        lag_sessions: 9,
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, stale);
+    assert!(gate.note.contains("sessions older"), "{}", gate.note);
+}
+
+#[test]
+fn a_short_newest_stretch_is_not_evaluated_even_with_a_long_earlier_one() {
+    let r = drift(25, 0.001, 0.010);
+    let input = with_stretches(
+        tracking_input(r.clone(), r.clone()),
+        vec![
+            stretch(1, r.clone(), r.clone()),
+            stretch(30, r[..19].to_vec(), r[..19].to_vec()),
+        ],
+    );
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(
+        gate.note.starts_with("19 paired sessions since 2026-01-30"),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn an_out_of_band_earlier_stretch_fails_the_gate_even_when_the_newest_passes() {
+    let r = drift(20, 0.001, 0.010);
+    let bad = drift(25, 0.01, -0.010);
+    let input = with_stretches(
+        tracking_input(r.clone(), r.clone()),
+        vec![
+            stretch(1, bad, drift(25, 0.001, 0.010)),
+            stretch(30, r.clone(), r.clone()),
+        ],
+    );
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note.contains("an earlier stretch is out of band"),
+        "{}",
+        gate.note
+    );
+    assert!(
+        gate.note.contains("(2026-01-01 to 2026-01-25, 25 sessions"),
+        "{}",
+        gate.note
+    );
+    // The value is the worst tracking error, the earlier stretch's.
+    let newest_only = tracking_gate_of(&r, tracking_input(r.clone(), r.clone()));
+    assert!(gate.value > newest_only.value, "{gate:?}");
+}
+
+#[test]
+fn an_in_band_earlier_stretch_is_judged_and_named_with_the_newest() {
+    let r = drift(20, 0.001, 0.010);
+    let earlier = drift(25, 0.001, 0.010);
+    let input = with_stretches(
+        tracking_input(r.clone(), r.clone()),
+        vec![
+            stretch(1, earlier.clone(), earlier),
+            stretch(30, r.clone(), r.clone()),
+        ],
+    );
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(
+        gate.note.contains("2026-01-30 to 2026-02-18, 20 sessions"),
+        "{}",
+        gate.note
+    );
+    assert!(
+        gate.note.contains("(2026-01-01 to 2026-01-25, 25 sessions"),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn an_earlier_stretch_under_the_floor_is_not_judged_and_the_note_says_so() {
+    let r = drift(20, 0.001, 0.010);
+    let input = with_stretches(
+        tracking_input(r.clone(), r.clone()),
+        vec![
+            stretch(1, drift(5, 0.01, -0.010), drift(5, 0.0, 0.0)),
+            stretch(30, r.clone(), r.clone()),
+        ],
+    );
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("1 earlier stretch of fewer than 20 sessions is not judged"),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn a_build_with_uncommitted_changes_is_not_evaluated_before_the_experiment() {
+    let r = drift(30, 0.001, 0.010);
+    let input = TrackingInput {
+        unusable: Some(UNUSABLE_DIRTY),
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("uncommitted changes"), "{}", gate.note);
+}
+
+#[test]
+fn leading_sessions_skipped_before_the_first_trade_are_named() {
+    let r = drift(25, 0.001, 0.010);
+    let input = TrackingInput {
+        leading_skipped: 3,
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("3 leading sessions are left out (before the engine first traded, or before the first month end after a change of universe)"),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn six_gaps_name_the_newest_five_and_the_count_of_the_rest() {
+    let r = drift(25, 0.001, 0.010);
+    let input = TrackingInput {
+        gaps: days(&[2, 3, 4, 5, 6, 7]),
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(
+        gate.note.ends_with(
+            "no equity and tracking pair for 2026-01-03, 2026-01-04, 2026-01-05, 2026-01-06, 2026-01-07 and 1 earlier"
+        ),
+        "{}",
+        gate.note
+    );
+}
+
+/// A failure remembered from an older run: days 1 to 25, 25 sessions, error 0.3, gap 0.2.
+fn remembered_failure() -> TrackingFailure {
+    TrackingFailure {
+        first: day(1),
+        last: day(25),
+        sessions: 25,
+        tracking_error: 0.3,
+        max_gap: 0.2,
+    }
+}
+
+#[test]
+fn a_remembered_failure_fails_the_gate_when_the_newest_run_is_short() {
+    let r = drift(5, 0.001, 0.010);
+    let input = TrackingInput {
+        earlier_failures: vec![remembered_failure()],
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("an earlier tracking run was out of band"),
+        "{}",
+        gate.note
+    );
+    assert!(
+        gate.note.contains(
+            "(2026-01-01 to 2026-01-25, 25 sessions: tracking error 0.3000, largest gap 0.2000)"
+        ),
+        "{}",
+        gate.note
+    );
+    // The newest stretch is not judged, so the remembered error is the worst.
+    assert_eq!(gate.value, Some(0.3));
+}
+
+#[test]
+fn a_remembered_failure_fails_even_when_the_newest_run_passes() {
+    let r = drift(20, 0.001, 0.010);
+    let input = TrackingInput {
+        earlier_failures: vec![remembered_failure()],
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("an earlier tracking run was out of band"),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn no_remembered_failure_changes_nothing() {
+    let r = drift(20, 0.001, 0.010);
+    let input = tracking_input(r.clone(), r.clone());
+    assert!(input.earlier_failures.is_empty());
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(!gate.note.contains("earlier tracking run"), "{}", gate.note);
+}
+
+#[test]
+fn a_remembered_failure_outranks_an_unreadable_newest_run() {
+    let r = drift(20, 0.001, 0.010);
+    let input = TrackingInput {
+        unreadable: true,
+        earlier_failures: vec![remembered_failure()],
+        ..tracking_input(Vec::new(), Vec::new())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note.contains("incomplete or malformed"),
+        "{}",
+        gate.note
+    );
+    assert!(
+        gate.note
+            .contains("an earlier tracking run was out of band"),
+        "{}",
+        gate.note
+    );
+    assert_eq!(gate.value, Some(0.3));
+}
+
+#[test]
+fn a_remembered_failure_outranks_an_unusable_newest_run() {
+    let r = drift(20, 0.001, 0.010);
+    let input = TrackingInput {
+        unusable: Some(UNUSABLE_INPUTS),
+        earlier_failures: vec![remembered_failure()],
+        ..tracking_input(Vec::new(), Vec::new())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(gate.note.contains("same inputs"), "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("an earlier tracking run was out of band"),
+        "{}",
+        gate.note
+    );
+}
+
+// ---- pairing the live and tracking returns ----------------------------------------------------
+
+/// January 2026, day `n`. Days past the 31st run on into February, so the longer fixtures work.
+fn day(n: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 1, 1).unwrap() + chrono::Days::new(u64::from(n.saturating_sub(1)))
+}
+
+fn days(ns: &[u32]) -> Vec<NaiveDate> {
+    ns.iter().map(|&n| day(n)).collect()
+}
+
+fn dec(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+/// Equity rows as `(day, equity)`.
+fn equity_rows(rows: &[(u32, &str)]) -> Vec<(NaiveDate, Decimal)> {
+    rows.iter()
+        .map(|&(n, equity)| (day(n), dec(equity)))
+        .collect()
+}
+
+/// Asserts two series have the same length and values to within 1e-12.
+fn assert_close(actual: &[f64], expected: &[f64]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?} vs {expected:?}");
+    for (a, e) in actual.iter().zip(expected) {
+        assert!((a - e).abs() < 1e-12, "{actual:?} vs {expected:?}");
+    }
+}
+
+/// Asserts the pairing is one stretch with the given returns.
+fn assert_paired(pair: Option<TrackingPairing>, live: &[f64], backtest: &[f64]) {
+    let pair = pair.expect("the series pair");
+    assert!(!pair.malformed, "{pair:?}");
+    assert_eq!(pair.stretches.len(), 1, "{pair:?}");
+    assert_close(&pair.stretches[0].live, live);
+    assert_close(&pair.stretches[0].backtest, backtest);
+}
+
+/// The inputs are malformed: no stretches and no gaps, flagged, which the gate reports as
+/// unreadable.
+fn assert_malformed(pair: Option<TrackingPairing>) {
+    let pair = pair.expect("malformed inputs still give a pairing");
+    assert!(pair.malformed, "{pair:?}");
+    assert!(
+        pair.stretches.is_empty() && pair.gaps.is_empty(),
+        "{pair:?}"
+    );
+}
+
+/// Asserts the pairing has exactly these stretches, given as `(first, last, live, backtest)`.
+fn assert_stretches(pair: &TrackingPairing, expected: &[(u32, u32, &[f64], &[f64])]) {
+    assert_eq!(pair.stretches.len(), expected.len(), "{pair:?}");
+    for (stretch, &(first, last, live, backtest)) in pair.stretches.iter().zip(expected) {
+        assert_eq!(
+            (stretch.first, stretch.last),
+            (day(first), day(last)),
+            "{pair:?}"
+        );
+        assert_close(&stretch.live, live);
+        assert_close(&stretch.backtest, backtest);
+    }
+}
+
+#[test]
+fn pair_tracking_needs_two_equity_rows() {
+    let returns = [0.0, 0.1];
+    assert_eq!(
+        pair_tracking(&equity_rows(&[]), &days(&[5, 6]), &returns),
+        None
+    );
+    assert_eq!(
+        pair_tracking(&equity_rows(&[(5, "100")]), &days(&[5, 6]), &returns),
+        None
+    );
+}
+
+#[test]
+fn pair_tracking_with_no_tracking_date_or_only_one_before_the_span_pairs_nothing_and_reports_no_gap()
+ {
+    // Edited: this used to expect `None`. `None` now means fewer than two equity rows only.
+    let eq = equity_rows(&[(5, "100"), (6, "110")]);
+    for pair in [
+        pair_tracking(&eq, &[], &[]),
+        // A tracking date only before the second equity row: nothing to compare yet.
+        pair_tracking(&eq, &days(&[4, 5]), &[0.0, 0.0]),
+    ] {
+        let pair = pair.expect("a pairing");
+        assert!(
+            pair.stretches.is_empty() && pair.gaps.is_empty(),
+            "{pair:?}"
+        );
+        assert!(!pair.malformed);
+    }
+}
+
+#[test]
+fn pair_tracking_pairs_the_live_and_backtest_returns_of_the_same_sessions() {
+    // Edited: day 6 is the first change in equity, so pairing starts on day 7.
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (7, "99")]);
+    let pair = pair_tracking(&eq, &days(&[5, 6, 7]), &[0.0, 0.05, -0.02]);
+    assert_paired(pair, &[-0.10], &[-0.02]);
+}
+
+#[test]
+fn pair_tracking_uses_only_the_tail_of_a_long_tracking_run() {
+    // Edited: day 8 is the first change, so pairing starts on day 9.
+    let eq = equity_rows(&[(7, "100"), (8, "101"), (9, "103")]);
+    let dates = days(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let returns = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.004, 0.02];
+    let pair = pair_tracking(&eq, &dates, &returns);
+    assert_paired(pair, &[2.0 / 101.0], &[0.02]);
+}
+
+#[test]
+fn pair_tracking_pairs_from_the_row_after_the_first_change_when_the_run_starts_later() {
+    // Edited: the run starts on day 6, the first change, so day 7 pairs with it.
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (7, "99")]);
+    let pair = pair_tracking(&eq, &days(&[6, 7]), &[0.05, -0.02]);
+    assert_paired(pair, &[-0.10], &[-0.02]);
+}
+
+#[test]
+fn pair_tracking_compares_only_up_to_the_last_tracking_date() {
+    // Edited: the equity runs to day 8, the tracking run to day 7. Day 8 is not compared.
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (7, "99"), (8, "105")]);
+    let pair = pair_tracking(&eq, &days(&[5, 6, 7]), &[0.0, 0.05, -0.02]);
+    assert_paired(pair, &[-0.10], &[-0.02]);
+}
+
+#[test]
+fn a_gap_splits_the_pairs_into_two_stretches() {
+    // Day 6 is the first change, so pairing runs from day 7. Equity lacks day 9: day 9 is the gap,
+    // days 7 and 8 form the first stretch, and days 11 and 12 (pairing again from day 11) the
+    // second. Day 10 has no pair: its previous row is day 8, and the tracking run has day 9.
+    let eq = equity_rows(&[
+        (5, "100"),
+        (6, "110"),
+        (7, "99"),
+        (8, "108.9"),
+        (10, "100"),
+        (11, "110"),
+        (12, "99"),
+    ]);
+    let dates = days(&[5, 6, 7, 8, 9, 10, 11, 12]);
+    let returns = [0.0, 0.1, -0.1, 0.1, 0.0, 0.0, 0.1, -0.1];
+    let pair = pair_tracking(&eq, &dates, &returns).unwrap();
+    assert_eq!(pair.gaps, vec![day(9)]);
+    assert_stretches(
+        &pair,
+        &[
+            (7, 8, &[-0.1, 0.1], &[-0.1, 0.1]),
+            (11, 12, &[0.1, -0.1], &[0.1, -0.1]),
+        ],
+    );
+}
+
+#[test]
+fn two_gaps_give_three_stretches() {
+    // Equity lacks day 9 and day 13. Stretches: 7 to 8, 11 to 12 and 15.
+    let eq = equity_rows(&[
+        (5, "100"),
+        (6, "110"),
+        (7, "99"),
+        (8, "108.9"),
+        (10, "100"),
+        (11, "110"),
+        (12, "99"),
+        (14, "108.9"),
+        (15, "98.01"),
+    ]);
+    let dates = days(&[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let returns = [0.0, 0.1, -0.1, 0.1, 0.0, 0.0, 0.1, -0.1, 0.0, 0.0, -0.1];
+    let pair = pair_tracking(&eq, &dates, &returns).unwrap();
+    assert_eq!(pair.gaps, vec![day(9), day(13)]);
+    assert_stretches(
+        &pair,
+        &[
+            (7, 8, &[-0.1, 0.1], &[-0.1, 0.1]),
+            (11, 12, &[0.1, -0.1], &[0.1, -0.1]),
+            (15, 15, &[-0.1], &[-0.1]),
+        ],
+    );
+}
+
+#[test]
+fn leading_unchanged_equity_and_the_first_change_are_skipped_not_gaps() {
+    // Equity is unchanged on days 1 to 3 and changes on day 4, the first change. Days 1 to 4 are
+    // skipped (not gaps), so the one stretch is days 5 and 6.
+    let eq = equity_rows(&[
+        (1, "100"),
+        (2, "100"),
+        (3, "100"),
+        (4, "101"),
+        (5, "102"),
+        (6, "103"),
+    ]);
+    let dates = days(&[1, 2, 3, 4, 5, 6]);
+    let returns = [0.0, 0.0, 0.0, 0.0099, 0.0098, 0.0098];
+    let pair = pair_tracking(&eq, &dates, &returns).unwrap();
+    assert_eq!(pair.leading_skipped, 3);
+    assert!(pair.gaps.is_empty(), "{pair:?}");
+    assert_stretches(
+        &pair,
+        &[(
+            5,
+            6,
+            &[102.0 / 101.0 - 1.0, 103.0 / 102.0 - 1.0],
+            &[0.0098, 0.0098],
+        )],
+    );
+}
+
+#[test]
+fn equity_that_never_changes_pairs_nothing() {
+    let eq = equity_rows(&[(5, "100"), (6, "100"), (7, "100"), (8, "100")]);
+    let pair = pair_tracking(&eq, &days(&[5, 6, 7, 8]), &[0.0, 0.0, 0.0, 0.0]).unwrap();
+    assert_eq!(pair.leading_skipped, 3);
+    assert!(
+        pair.stretches.is_empty() && pair.gaps.is_empty(),
+        "{pair:?}"
+    );
+    assert!(!pair.malformed);
+}
+
+#[test]
+fn a_stretch_with_no_pairs_is_not_kept() {
+    // Day 7 is the only gap, and no pair comes after the first change before it: no stretch.
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (8, "99")]);
+    let pair = pair_tracking(&eq, &days(&[5, 6, 7, 8]), &[0.0, 0.05, 0.01, -0.02]).unwrap();
+    assert!(pair.stretches.is_empty(), "{pair:?}");
+    assert_eq!(pair.gaps, vec![day(7)]);
+}
+
+#[test]
+fn a_tracking_session_the_equity_lacks_is_the_gap_and_nothing_after_it_is_left() {
+    // Day 7 is in the tracking run and the equity series has no row for it: the gap. Day 8 is not
+    // paired, since the tracking session before it is not an equity row, and there is no stretch.
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (8, "99")]);
+    let pair = pair_tracking(&eq, &days(&[5, 6, 7, 8]), &[0.0, 0.05, 0.01, -0.02]).unwrap();
+    assert!(pair.stretches.is_empty());
+    assert_eq!(pair.gaps, vec![day(7)]);
+    assert!(!pair.malformed);
+}
+
+#[test]
+fn an_equity_row_the_tracking_run_lacks_is_the_gap() {
+    // Edited: day 6 is the first change, so the first pair is day 7. The tracking run lacks day
+    // 6 and so its return for day 7 spans other sessions: day 7 is the gap.
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (7, "99")]);
+    let pair = pair_tracking(&eq, &days(&[5, 7]), &[0.0, 0.01]).unwrap();
+    assert!(pair.stretches.is_empty());
+    assert_eq!(pair.gaps, vec![day(7)]);
+    assert!(!pair.malformed);
+}
+
+#[test]
+fn a_zero_or_negative_previous_equity_is_a_gap_at_that_session() {
+    // Edited: the previous equity must be positive. Day 8 follows the row of day 7, whose equity
+    // is not positive, so day 8 is the gap. Day 7 itself pairs with day 6.
+    let zero = equity_rows(&[(5, "100"), (6, "110"), (7, "0"), (8, "50")]);
+    let pair = pair_tracking(&zero, &days(&[5, 6, 7, 8]), &[0.0, 0.1, -0.1, 0.0]).unwrap();
+    assert_eq!(pair.gaps, vec![day(8)]);
+    assert_stretches(&pair, &[(7, 7, &[-1.0], &[-0.1])]);
+    let negative = equity_rows(&[(5, "100"), (6, "110"), (7, "-5"), (8, "110")]);
+    let pair = pair_tracking(&negative, &days(&[5, 6, 7, 8]), &[0.0, 0.1, -0.1, 0.0]).unwrap();
+    assert_eq!(pair.gaps, vec![day(8)]);
+    assert_stretches(&pair, &[(7, 7, &[-1.0 - 5.0 / 110.0], &[-0.1])]);
+}
+
+#[test]
+fn a_gap_drops_the_sessions_up_to_it_and_keeps_the_rest() {
+    // Edited: the first change is day 6, so pairing starts on day 8. Tracking has days 5 to 10.
+    // The equity has no row for day 7, so the gap is day 7 and the stretch keeps days 9 and 10
+    // only. Day 8's equity return spans day 7, so it is dropped too.
+    let eq = equity_rows(&[
+        (5, "100"),
+        (6, "110"),
+        (8, "99"),
+        (9, "108.9"),
+        (10, "98.01"),
+    ]);
+    let dates = days(&[5, 6, 7, 8, 9, 10]);
+    let returns = [0.0, 0.1, 0.5, -0.3, 0.1, -0.1];
+    let pair = pair_tracking(&eq, &dates, &returns).unwrap();
+    assert_stretches(&pair, &[(9, 10, &[0.1, -0.1], &[0.1, -0.1])]);
+    assert_eq!(pair.gaps, vec![day(7)]);
+}
+
+#[test]
+fn no_gap_leaves_no_gaps() {
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (7, "99")]);
+    let pair = pair_tracking(&eq, &days(&[5, 6, 7]), &[0.0, 0.05, -0.02]).unwrap();
+    assert!(pair.gaps.is_empty());
+    assert_stretches(&pair, &[(7, 7, &[-0.10], &[-0.02])]);
+}
+
+#[test]
+fn a_tracking_session_after_the_last_equity_row_inside_the_span_is_a_gap() {
+    // Edited: the tracking run ends on day 8, before the equity's last row (day 9). Day 8 has no
+    // equity row, so it is the trailing gap. Day 7 pairs with day 6.
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (7, "99"), (9, "110")]);
+    let pair = pair_tracking(&eq, &days(&[5, 6, 7, 8]), &[0.0, 0.1, -0.1, 0.2]).unwrap();
+    assert_eq!(pair.gaps, vec![day(8)]);
+    assert_stretches(&pair, &[(7, 7, &[-0.1], &[-0.1])]);
+}
+
+#[test]
+fn pair_tracking_with_different_lengths_is_malformed() {
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (7, "99")]);
+    assert_malformed(pair_tracking(&eq, &days(&[5, 6, 7]), &[0.0, 0.05]));
+    assert_malformed(pair_tracking(&eq, &days(&[5, 6]), &[0.0, 0.05, -0.02]));
+}
+
+#[test]
+fn pair_tracking_with_unsorted_or_repeated_tracking_dates_is_malformed() {
+    let eq = equity_rows(&[(5, "100"), (6, "110"), (7, "99")]);
+    assert_malformed(pair_tracking(&eq, &days(&[5, 7, 6]), &[0.0, -0.02, 0.05]));
+    assert_malformed(pair_tracking(&eq, &days(&[5, 6, 6]), &[0.0, 0.05, 0.05]));
+}
+
+#[test]
+fn pair_tracking_with_equity_out_of_date_order_is_malformed() {
+    let eq = equity_rows(&[(6, "110"), (5, "100")]);
+    assert_malformed(pair_tracking(&eq, &days(&[5, 6]), &[0.0, 0.05]));
+}
+
+#[test]
+fn tracking_sessions_before_the_first_change_are_not_gaps() {
+    // Replaces the old gap-at-day-6 case: day 6 is before the first change (day 7), so the
+    // tracking run having it and the equity lacking it is not a gap.
+    let eq = equity_rows(&[(5, "100"), (7, "110"), (8, "99")]);
+    let pair = pair_tracking(&eq, &days(&[6, 7, 8]), &[0.0, 0.1, -0.1]).unwrap();
+    assert!(pair.gaps.is_empty(), "{pair:?}");
+    assert_stretches(&pair, &[(8, 8, &[-0.1], &[-0.1])]);
+    // With nothing after the first change, nothing is paired and nothing is a gap.
+    let pair = pair_tracking(
+        &equity_rows(&[(5, "100"), (7, "110")]),
+        &days(&[6, 7]),
+        &[0.0, 0.1],
+    )
+    .unwrap();
+    assert!(
+        pair.stretches.is_empty() && pair.gaps.is_empty(),
+        "{pair:?}"
+    );
+}
+
+// ---- the tracking gate from the store -------------------------------------------------------
+
+/// Records the equity of `version` in `environment` for each `(day, equity)` row of January 2026.
+async fn record_equity(
+    client: &Client,
+    version: StrategyVersionId,
+    environment: &str,
+    rows: &[(u32, &str)],
+) {
+    for &(n, equity) in rows {
+        account_equity::insert(
+            client,
+            version,
+            environment,
+            day(n),
+            dec(equity),
+            UnixNanos::from(T),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// Registers a tracking run of `version` with its returns over `dates`, under costs A (the same
+/// inputs as the candidate backtests of these tests), and returns its trial id.
+async fn tracking_run(
+    client: &Client,
+    version: StrategyVersionId,
+    dates: &[NaiveDate],
+    returns: &[f64],
+) -> i64 {
+    tracking_run_with_costs(client, version, dates, returns, costs_a()).await
+}
+
+/// Registers a tracking run of `version` with its returns over `dates` and costs `costs`, made
+/// from a clean build, with the candidate's requested start (`REQUESTED_START`), and returns its
+/// trial id.
+async fn tracking_run_with_costs(
+    client: &Client,
+    version: StrategyVersionId,
+    dates: &[NaiveDate],
+    returns: &[f64],
+    costs: Value,
+) -> i64 {
+    tracking_run_from(client, version, dates, returns, costs, REQUESTED_START).await
+}
+
+/// As `tracking_run_with_costs`, with the requested start `requested_start` instead.
+async fn tracking_run_from(
+    client: &Client,
+    version: StrategyVersionId,
+    dates: &[NaiveDate],
+    returns: &[f64],
+    costs: Value,
+    requested_start: u64,
+) -> i64 {
+    let id = register(
+        client,
+        version,
+        TrialKind::Backtest,
+        Some(json!({"tracking": true})),
+    )
+    .await;
+    let mut result = result_with_costs(json!(returns), costs);
+    result["requested_start"] = json!(requested_start);
+    result["dirty_build"] = json!(false);
+    result["session_dates"] = json!(dates.iter().map(ToString::to_string).collect::<Vec<_>>());
+    trial_result::insert(client, id, &result, UnixNanos::from(T))
+        .await
+        .unwrap();
+    id
+}
+
+/// Registers an ordinary backtest of `version` with the returns given and costs `costs`, and
+/// returns its trial id. It is the candidate the tracking run is compared with.
+async fn backtest_with_costs(
+    client: &Client,
+    version: StrategyVersionId,
+    returns: &[f64],
+    costs: Value,
+) -> i64 {
+    let id = register(client, version, TrialKind::Backtest, None).await;
+    trial_result::insert(
+        client,
+        id,
+        &result_with_costs(json!(returns), costs),
+        UnixNanos::from(T),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+/// The equity of the first `len` January days: 100 on day 1, then up 10% and down 10% alternately,
+/// so the return of day `d` (from day 2 on) is `wave_returns_of(len)[d - 1]`. Exact in `Decimal`
+/// up to 28 steps; beyond that the product rounds at the 28th decimal place, far below any tolerance
+/// the tests use.
+fn wave_equity_of(len: usize) -> Vec<Decimal> {
+    let mut equity = vec![dec("100")];
+    for index in 1..len {
+        let factor = if index % 2 == 1 {
+            dec("1.1")
+        } else {
+            dec("0.9")
+        };
+        let next = equity[index - 1] * factor;
+        equity.push(next);
+    }
+    equity
+}
+
+/// The daily returns of the first `len` January days that match `wave_equity_of` (day 1 has none).
+fn wave_returns_of(len: usize) -> Vec<f64> {
+    (0..len)
+        .map(|index| match index {
+            0 => 0.0,
+            i if i % 2 == 1 => 0.1,
+            _ => -0.1,
+        })
+        .collect()
+}
+
+/// The daily returns of January days 1 to 31 that match `wave_equity` (day 1 has none).
+fn wave_returns() -> Vec<f64> {
+    wave_returns_of(31)
+}
+
+/// Records the wave equity of `version` in `environment` for the given January days.
+async fn record_wave(client: &Client, version: StrategyVersionId, environment: &str, days: &[u32]) {
+    let longest = days.iter().copied().max().map_or(0, |n| n as usize);
+    let equity = wave_equity_of(longest);
+    for &n in days {
+        account_equity::insert(
+            client,
+            version,
+            environment,
+            day(n),
+            equity[(n - 1) as usize],
+            UnixNanos::from(T),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// The January days `from` to `to`, inclusive.
+fn day_range(from: u32, to: u32) -> Vec<u32> {
+    (from..=to).collect()
+}
+
+#[tokio::test]
+async fn the_tracking_gate_is_not_evaluated_without_equity_rows() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    tracking_run(&client, v, &days(&[5, 6, 7]), &[0.0, 0.1, -0.1]).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    assert_eq!(inputs.live, None);
+    let report = build_report(&inputs);
+    let gate = find(&report, "tracking");
+    assert_eq!(gate.status, GateStatus::NotEvaluated);
+    assert!(gate.note.contains("no live returns yet"), "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_tracking_gate_is_judged_from_equity_rows_and_a_tracking_run() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    // Edited: 22 equity rows. Day 2 is the first change in equity (the wave starts with a move), so
+    // pairing starts on day 3 and gives the floor's 20 sessions. A candidate backtest with the
+    // tracking run's inputs. Day 2 is 0.1 and day 3 is -0.1.
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    let dates = days(&day_range(1, 22));
+    tracking_run(&client, v, &dates, &wave_returns()[..22]).await;
+    backtest_with_costs(&client, v, &wave_returns()[..22], costs_a()).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.environment, "paper");
+    assert_eq!(input.leading_skipped, 1);
+    assert!(input.gaps.is_empty());
+    assert_eq!(input.lag_sessions, 0);
+    assert!(input.unusable.is_none() && !input.unreadable);
+    assert_eq!(input.stretches.len(), 1);
+    let stretch = &input.stretches[0];
+    assert_eq!((stretch.first, stretch.last), (day(3), day(22)));
+    assert_close(&stretch.live, &wave_returns()[2..22]);
+    assert_close(&stretch.backtest, &wave_returns()[2..22]);
+    let report = build_report(&inputs);
+    let gate = find(&report, "tracking");
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(gate.value.expect("a tracking error").abs() < 1e-12);
+    for text in [
+        "paper",
+        "2026-01-03",
+        "2026-01-22",
+        "20 sessions",
+        "1 leading",
+    ] {
+        assert!(gate.note.contains(text), "{} lacks {text}", gate.note);
+    }
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_with_other_costs_is_not_evaluated() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    let dates = days(&day_range(1, 22));
+    // The candidate was run with costs A; the tracking run with costs B.
+    backtest_with_costs(&client, v, &wave_returns()[..22], costs_a()).await;
+    tracking_run_with_costs(&client, v, &dates, &wave_returns()[..22], costs_b()).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, Some(UNUSABLE_INPUTS));
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("same inputs"), "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+/// Fifty days of the wave (January, then February), the paper equity lacking day 23, and a tracking
+/// run over every day with `tracking_returns`. Day 2 is the first change, so the first stretch is
+/// days 3 to 22 (20 pairs) and the newest is days 25 to 50 (26 pairs).
+async fn missed_session_fixture(client: &Client, v: StrategyVersionId, tracking_returns: Vec<f64>) {
+    let equity_days: Vec<u32> = day_range(1, 50).into_iter().filter(|&n| n != 23).collect();
+    record_wave(client, v, "paper", &equity_days).await;
+    tracking_run(client, v, &days(&day_range(1, 50)), &tracking_returns).await;
+    backtest_with_costs(client, v, &wave_returns_of(50), costs_a()).await;
+}
+
+#[tokio::test]
+async fn a_missed_session_is_named_and_the_rest_is_judged() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    // Edited: the earlier stretch is now also 20 sessions, in band, so both are judged and named.
+    missed_session_fixture(&client, v, wave_returns_of(50)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.gaps, vec![day(23)]);
+    assert_eq!(input.leading_skipped, 1);
+    assert_eq!(input.stretches.len(), 2);
+    assert_eq!(
+        (input.stretches[0].first, input.stretches[0].last),
+        (day(3), day(22))
+    );
+    assert_eq!(
+        (input.stretches[1].first, input.stretches[1].last),
+        (day(25), day(50))
+    );
+    assert_eq!(input.stretches[1].live.len(), 26);
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(gate.note.contains("26 sessions"), "{}", gate.note);
+    assert!(
+        gate.note.contains("(2026-01-03 to 2026-01-22, 20 sessions"),
+        "{}",
+        gate.note
+    );
+    assert!(
+        gate.note
+            .contains("no equity and tracking pair for 2026-01-23"),
+        "{}",
+        gate.note
+    );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_missed_session_cannot_hide_an_earlier_failure() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    // The tracking run's returns for days 3 to 22 are the wave's negated: the earlier stretch
+    // diverges badly. The newest stretch (days 25 to 50) matches, and the gate must still fail.
+    let mut returns = wave_returns_of(50);
+    for (index, value) in returns.iter_mut().enumerate() {
+        if (2..22).contains(&index) {
+            *value = -*value;
+        }
+    }
+    missed_session_fixture(&client, v, returns).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note.contains("an earlier stretch is out of band"),
+        "{}",
+        gate.note
+    );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dirty_tracking_run_is_not_evaluated() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    // Made from a build with uncommitted changes: the stored result says so.
+    let id = register(
+        &client,
+        v,
+        TrialKind::Backtest,
+        Some(json!({"tracking": true})),
+    )
+    .await;
+    let mut result = result_with_costs(json!(wave_returns()[..22]), costs_a());
+    result["dirty_build"] = json!(true);
+    result["session_dates"] = json!(
+        days(&day_range(1, 22))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    );
+    trial_result::insert(&client, id, &result, UnixNanos::from(T))
+        .await
+        .unwrap();
+    backtest_with_costs(&client, v, &wave_returns()[..22], costs_a()).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, Some(UNUSABLE_DIRTY));
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("uncommitted changes"), "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_tracking_run_is_not_evaluated() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    // Equity to day 22; the tracking run ends at day 15, seven equity rows earlier.
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    tracking_run(&client, v, &days(&day_range(1, 15)), &wave_returns()[..15]).await;
+    backtest_with_costs(&client, v, &wave_returns()[..15], costs_a()).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.lag_sessions, 7);
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("7 sessions older"), "{}", gate.note);
+    assert!(
+        gate.note.contains("make a new tracking run"),
+        "{}",
+        gate.note
+    );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_equity_is_preferred_over_paper() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_equity(&client, v, "paper", &[(5, "100"), (6, "110"), (7, "99")]).await;
+    record_equity(
+        &client,
+        v,
+        "live",
+        &[(5, "100"), (6, "120"), (7, "90"), (8, "99")],
+    )
+    .await;
+    tracking_run(&client, v, &days(&[5, 6, 7, 8]), &[0.0, 0.2, -0.25, 0.1]).await;
+    // Edited: a candidate with the tracking run's inputs, so the run is usable.
+    backtest_with_costs(&client, v, &[0.0, 0.2, -0.25, 0.1], costs_a()).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.environment, "live");
+    // Edited: day 6 is the first change in live equity, so pairing starts on day 7. The live rows
+    // give -0.25 (90 over 120) and 0.1 (99 over 90); paper's would give -0.1 and 0.1.
+    assert_eq!(input.stretches.len(), 1);
+    assert_close(&input.stretches[0].live, &[-0.25, 0.1]);
+    assert_close(&input.stretches[0].backtest, &[-0.25, 0.1]);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_tracking_result_leaves_the_gate_uncomputable() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_equity(&client, v, "paper", &[(5, "100"), (6, "110"), (7, "99")]).await;
+    let id = register(
+        &client,
+        v,
+        TrialKind::Backtest,
+        Some(json!({"tracking": true})),
+    )
+    .await;
+    // Edited: the run must be usable (clean build, the candidate's inputs) for its malformed series
+    // to be read at all.
+    let mut result = result_with_costs(json!([0.0, 0.1, -0.1]), costs_a());
+    result["dirty_build"] = json!(false);
+    result["session_dates"] = json!(["2026-01-05", "not a date", "2026-01-07"]);
+    trial_result::insert(&client, id, &result, UnixNanos::from(T))
+        .await
+        .unwrap();
+    backtest_with_costs(&client, v, &[0.0, 0.1, -0.1], costs_a()).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    // Edited: the malformed result is now an unreadable tracking input, not two empty series.
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert!(input.unreadable);
+    assert!(input.stretches.is_empty() && input.gaps.is_empty());
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(
+        gate.note.contains("incomplete or malformed"),
+        "{}",
+        gate.note
+    );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_never_becomes_the_candidate() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    let ordinary = register(&client, v, TrialKind::Backtest, None).await;
+    trial_result::insert(
+        &client,
+        ordinary,
+        &stored_result(json!([0.01, -0.02]), false),
+        UnixNanos::from(T),
+    )
+    .await
+    .unwrap();
+    // The tracking run is newer, so it would be the candidate if it were a trial.
+    tracking_run(&client, v, &days(&[5, 6]), &[0.0, 0.1]).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let report = build_report(&inputs);
+    assert_eq!(report.candidate_trial_id, Some(ordinary));
+
+    drop(client);
+    db.drop_db().await.unwrap();
 }
 
 // ---- info -----------------------------------------------------------------------------------
@@ -2375,7 +3767,7 @@ fn passing_inputs() -> ReportInputs {
     let mut i = inputs(1, trials, 11);
     i.holdout_looks = 1;
     i.replay = (0, 3);
-    i.live = Some((cand.clone(), cand));
+    i.live = Some(tracking_input(cand.clone(), cand));
     i
 }
 
@@ -2400,8 +3792,8 @@ fn all_pass_holds_only_when_every_gate_passes() {
     // Each flip breaks exactly the gate named, and only that one must be non-passing.
     type Flip = fn(&mut ReportInputs);
     let flips: [(&str, Flip); 7] = [
-        ("trial_budget", |i| i.lifetime_trials = 101),
-        ("deflated_sharpe", |i| i.lifetime_trials = 30),
+        ("trial_budget", |i| i.selection_trials = 101),
+        ("deflated_sharpe", |i| i.selection_trials = 30),
         ("pbo", |i| {
             for trial in &mut i.trials {
                 if trial.trial_id < 10 {
@@ -2413,7 +3805,10 @@ fn all_pass_holds_only_when_every_gate_passes() {
         ("replay", |i| i.replay = (1, 3)),
         ("risk_breaches", |i| i.risk_breaches = 1),
         ("tracking", |i| {
-            i.live = Some((drift(500, 0.01, -0.010), drift(500, 0.011, 0.010)));
+            i.live = Some(tracking_input(
+                drift(500, 0.01, -0.010),
+                drift(500, 0.011, 0.010),
+            ));
         }),
     ];
     for (name, flip) in flips {
@@ -2620,6 +4015,10 @@ async fn register(
     .unwrap()
 }
 
+/// The requested start date every fixture result carries, candidates and tracking runs alike (the
+/// tracking gate compares them).
+const REQUESTED_START: u64 = 1_420_070_400_000_000_000;
+
 /// A backtest result as `backtest_job` stores it, with the given returns. Results stored
 /// before the run fields existed have no build state, so they are not usable.
 fn stored_result(returns: Value, holdout: bool) -> Value {
@@ -2629,9 +4028,21 @@ fn stored_result(returns: Value, holdout: bool) -> Value {
         "returns_complete": true,
         "holdout": holdout,
         "data_snapshot_id": "snap",
-        "requested_start": 0,
+        "requested_start": REQUESTED_START,
         "requested_end": 1000,
     })
+}
+
+/// A stored result with the inputs the candidate and tracking comparison reads (see
+/// `same_inputs`): costs `costs`, symbols SPY, limits "aaa", starting cash 100000 and seed 7.
+fn result_with_costs(returns: Value, costs: Value) -> Value {
+    let mut result = stored_result(returns, false);
+    result["costs"] = costs;
+    result["symbols"] = json!(["SPY"]);
+    result["limits_hash"] = json!("aaa");
+    result["starting_cash"] = json!("100000");
+    result["seed"] = json!(7);
+    result
 }
 
 #[tokio::test]
@@ -2700,6 +4111,878 @@ async fn load_inputs_counts_every_trial_and_reads_backtest_results_only() {
     assert_eq!(inputs.risk_breaches, 0);
     assert_eq!(inputs.sent_orders, 0);
     assert_eq!(inputs.live, None);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+/// Midnight UTC of January day `n`, as the engine's run start.
+fn engine_start(n: u32) -> UnixNanos {
+    engine_start_on(day(n))
+}
+
+/// Midnight UTC of `date`, as the engine's run start.
+fn engine_start_on(date: NaiveDate) -> UnixNanos {
+    let seconds = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    UnixNanos::from(u64::try_from(seconds).unwrap() * 1_000_000_000)
+}
+
+/// Registers a tracking run of `version` over January days 1 to `len` with the candidate's inputs,
+/// made from a build with uncommitted changes (`dirty_build` true), and returns its trial id.
+async fn dirty_tracking_run(client: &Client, version: StrategyVersionId, len: u32) -> i64 {
+    let id = register(
+        client,
+        version,
+        TrialKind::Backtest,
+        Some(json!({"tracking": true})),
+    )
+    .await;
+    let returns = wave_returns()[..usize::try_from(len).unwrap()].to_vec();
+    let mut result = result_with_costs(json!(returns), costs_a());
+    result["dirty_build"] = json!(true);
+    result["session_dates"] = json!(
+        days(&day_range(1, len))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    );
+    trial_result::insert(client, id, &result, UnixNanos::from(T))
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn a_newer_dirty_tracking_run_does_not_replace_a_usable_one() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    backtest_with_costs(&client, v, &wave_returns()[..22], costs_a()).await;
+    tracking_run(&client, v, &days(&day_range(1, 22)), &wave_returns()[..22]).await;
+    dirty_tracking_run(&client, v, 22).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert_eq!(input.stretches.len(), 1);
+    assert_eq!(
+        (input.stretches[0].first, input.stretches[0].last),
+        (day(3), day(22))
+    );
+    assert_eq!(
+        find(&build_report(&inputs), "tracking").status,
+        GateStatus::Pass
+    );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+/// The negated wave returns of the first `len` January days: a tracking run that diverges from the
+/// engine's wave, far out of band.
+fn negated_wave_returns_of(len: usize) -> Vec<f64> {
+    wave_returns_of(len).into_iter().map(|r| -r).collect()
+}
+
+#[tokio::test]
+async fn a_shorter_newer_tracking_run_cannot_set_a_failure_aside() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 45)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(45), costs_a()).await;
+    tracking_run(
+        &client,
+        v,
+        &days(&day_range(1, 45)),
+        &negated_wave_returns_of(45),
+    )
+    .await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+
+    // A newer, clean, usable run that covers only the first eight days: it pairs six sessions.
+    tracking_run(&client, v, &days(&day_range(1, 8)), &wave_returns_of(8)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert_eq!(input.stretches.len(), 1);
+    assert_eq!(input.stretches[0].live.len(), 6);
+    assert_eq!(input.earlier_failures.len(), 1, "{input:?}");
+    let failure = input.earlier_failures.first().expect("a failure");
+    assert_eq!(
+        (failure.first, failure.last, failure.sessions),
+        (day(3), day(45), 43)
+    );
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("an earlier tracking run was out of band"),
+        "{}",
+        gate.note
+    );
+    assert!(
+        gate.note.contains("(2026-01-03 to 2026-02-14, 43 sessions"),
+        "{}",
+        gate.note
+    );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_older_in_band_run_adds_no_failure() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 45)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(45), costs_a()).await;
+    tracking_run(&client, v, &days(&day_range(1, 45)), &wave_returns_of(45)).await;
+    tracking_run(&client, v, &days(&day_range(1, 8)), &wave_returns_of(8)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert!(input.earlier_failures.is_empty(), "{input:?}");
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_older_unusable_run_is_not_remembered() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 45)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(45), costs_a()).await;
+    // Out of band, but made from a build with uncommitted changes: it is never used.
+    let dirty = register(
+        &client,
+        v,
+        TrialKind::Backtest,
+        Some(json!({"tracking": true})),
+    )
+    .await;
+    let mut result = result_with_costs(json!(negated_wave_returns_of(45)), costs_a());
+    result["dirty_build"] = json!(true);
+    result["session_dates"] = json!(
+        days(&day_range(1, 45))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    );
+    trial_result::insert(&client, dirty, &result, UnixNanos::from(T))
+        .await
+        .unwrap();
+    tracking_run(&client, v, &days(&day_range(1, 8)), &wave_returns_of(8)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert!(input.earlier_failures.is_empty(), "{input:?}");
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_dirty_tracking_run_is_unusable() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    backtest_with_costs(&client, v, &wave_returns()[..22], costs_a()).await;
+    dirty_tracking_run(&client, v, 22).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, Some(UNUSABLE_DIRTY));
+    assert!(input.stretches.is_empty() && input.gaps.is_empty());
+    assert_eq!((input.leading_skipped, input.lag_sessions), (0, 0));
+    assert!(!input.unreadable);
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("uncommitted changes"), "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_with_other_symbols_than_the_engine_is_unusable() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    // The candidate and the tracking run trade SPY; the engine trades AAPL.
+    backtest_with_costs(&client, v, &wave_returns()[..22], costs_a()).await;
+    tracking_run(&client, v, &days(&day_range(1, 22)), &wave_returns()[..22]).await;
+    trial_registry::insert_live(
+        &client,
+        v,
+        "paper",
+        &["AAPL".to_owned()],
+        engine_start(1),
+        UnixNanos::from(T),
+    )
+    .await
+    .unwrap();
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, Some(UNUSABLE_SYMBOLS));
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(
+        gate.note.contains("symbols the engine trades"),
+        "{}",
+        gate.note
+    );
+
+    // The engine moves to SPY: the same tracking run is now usable. The SPY run began with a change
+    // of universe on January 1, so its first month (all of the equity) is left out, not compared.
+    trial_registry::insert_live(
+        &client,
+        v,
+        "paper",
+        &["SPY".to_owned()],
+        engine_start(1),
+        UnixNanos::from(T),
+    )
+    .await
+    .unwrap();
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert_eq!(input.leading_skipped, 22);
+    assert!(input.stretches.is_empty(), "{input:?}");
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn equity_before_the_engines_current_run_is_left_out() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    backtest_with_costs(&client, v, &wave_returns()[..22], costs_a()).await;
+    tracking_run(&client, v, &days(&day_range(1, 22)), &wave_returns()[..22]).await;
+    // The engine's current run started on day 6: days 1 to 5 belong to another run.
+    trial_registry::insert_live(
+        &client,
+        v,
+        "paper",
+        &["SPY".to_owned()],
+        engine_start(6),
+        UnixNanos::from(T),
+    )
+    .await
+    .unwrap();
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    // Day 6 is the first row; day 7 is the first change, so pairing starts on day 8.
+    assert_eq!(input.leading_skipped, 1);
+    assert!(input.gaps.is_empty());
+    assert_eq!(input.stretches.len(), 1);
+    assert_eq!(input.stretches[0].first, day(8));
+    assert_eq!(input.stretches[0].live.len(), 15);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn equity_without_a_live_trial_is_still_read() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    backtest_with_costs(&client, v, &wave_returns()[..22], costs_a()).await;
+    tracking_run(&client, v, &days(&day_range(1, 22)), &wave_returns()[..22]).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert_eq!(input.leading_skipped, 1);
+    assert_eq!(input.stretches[0].first, day(3));
+    assert_eq!(input.stretches[0].live.len(), 20);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+/// The scenario of the universe tests: thirty days of paper equity under a candidate of 45 days,
+/// one engine run trading SPY from day 1 and a clean tracking run over 45 days that trades SPY and
+/// returns `tracking`. Returns the version.
+async fn universe_scenario(client: &Client, tracking: Vec<f64>) -> StrategyVersionId {
+    let v = version(client, 1).await;
+    record_wave(client, v, "paper", &day_range(1, 30)).await;
+    backtest_with_costs(client, v, &wave_returns_of(45), costs_a()).await;
+    trial_registry::insert_live(
+        client,
+        v,
+        "paper",
+        &["SPY".to_owned()],
+        engine_start(1),
+        UnixNanos::from(T),
+    )
+    .await
+    .unwrap();
+    tracking_run(client, v, &days(&day_range(1, 45)), &tracking).await;
+    v
+}
+
+/// Changes the engine's universe on day 31 to nothing and back to SPY on day 32, and records the
+/// equity of day 32.
+async fn change_universe_and_back(client: &Client, v: StrategyVersionId) {
+    for (start, symbols) in [(31, Vec::new()), (32, vec!["SPY".to_owned()])] {
+        trial_registry::insert_live(
+            client,
+            v,
+            "paper",
+            &symbols,
+            engine_start(start),
+            UnixNanos::from(T),
+        )
+        .await
+        .unwrap();
+    }
+    record_wave(client, v, "paper", &[32]).await;
+}
+
+#[tokio::test]
+async fn changing_the_universe_and_back_does_not_set_a_failure_aside() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = universe_scenario(&client, negated_wave_returns_of(45)).await;
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    assert_eq!(
+        find(&build_report(&inputs), "tracking").status,
+        GateStatus::Fail
+    );
+
+    change_universe_and_back(&client, v).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert!(!input.earlier_failures.is_empty(), "{input:?}");
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_earlier_run_in_band_adds_no_failure() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = universe_scenario(&client, wave_returns_of(45)).await;
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    assert_eq!(
+        find(&build_report(&inputs), "tracking").status,
+        GateStatus::Pass
+    );
+
+    change_universe_and_back(&client, v).await;
+
+    // The current run has one equity row and nothing is out of band: no live returns yet.
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    assert!(inputs.live.is_none(), "{:?}", inputs.live);
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert_eq!(gate.note, "no live returns yet");
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_earlier_run_is_judged_only_by_tracking_runs_with_its_symbols() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 45)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(45), costs_a()).await;
+    // Days 1 to 29 belong to a run trading AAPL; days 30 to 45 to a run trading SPY, the
+    // candidate's symbols, so its tracking runs are usable for it.
+    for (start, symbol) in [(1, "AAPL"), (30, "SPY")] {
+        trial_registry::insert_live(
+            &client,
+            v,
+            "paper",
+            &[symbol.to_owned()],
+            engine_start(start),
+            UnixNanos::from(T),
+        )
+        .await
+        .unwrap();
+    }
+    // A failing run that trades SPY covers the AAPL run's days too. It is judged for the SPY
+    // run only: its stretch of 12 sessions there (the SPY run's first month, January 30 and 31,
+    // is left out) is under the floor, so the gate is not evaluated.
+    tracking_run(
+        &client,
+        v,
+        &days(&day_range(1, 45)),
+        &negated_wave_returns_of(45),
+    )
+    .await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert!(input.earlier_failures.is_empty(), "{input:?}");
+    assert_eq!(input.unusable, None);
+    assert_eq!(input.stretches.len(), 1, "{input:?}");
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_universe_change_on_a_months_last_session_leaves_out_the_next_month_too() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    // 1 January to 31 March. The SPY run is registered on 31 January: one row in its first
+    // month, so the engine may hold the old positions through February.
+    let all = day_range(1, 90);
+    record_wave(&client, v, "paper", &all).await;
+    backtest_with_costs(&client, v, &wave_returns_of(90), costs_a()).await;
+    for (start, symbol) in [(1, "AAPL"), (31, "SPY")] {
+        trial_registry::insert_live(
+            &client,
+            v,
+            "paper",
+            &[symbol.to_owned()],
+            engine_start(start),
+            UnixNanos::from(T),
+        )
+        .await
+        .unwrap();
+    }
+    tracking_run(&client, v, &days(&all), &wave_returns_of(90)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    let first = input.stretches.first().expect("a stretch").first;
+    // 31 January and the 28 days of February are left out (29 rows). 1 March is then the row
+    // returns are measured from and 2 March the first change, which counts as one more skipped
+    // session: pairing starts on 3 March.
+    assert_eq!(input.leading_skipped, 30, "{input:?}");
+    assert_eq!(first, day(62));
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn equity_before_the_first_live_trial_is_ignored() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 60)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(60), costs_a()).await;
+    // Days 1 to 29 are out of band, the rest in band; day 30 is missing from the run. The engine's
+    // first run starts on day 30, so the out-of-band days belong to no run and are not judged.
+    let wave = wave_returns_of(60);
+    let dates: Vec<u32> = day_range(1, 60).into_iter().filter(|&n| n != 30).collect();
+    let returns: Vec<f64> = dates
+        .iter()
+        .map(|&n| {
+            let r = wave[(n - 1) as usize];
+            if n < 30 { -r } else { r }
+        })
+        .collect();
+    tracking_run(&client, v, &days(&dates), &returns).await;
+    trial_registry::insert_live(
+        &client,
+        v,
+        "paper",
+        &["SPY".to_owned()],
+        engine_start(30),
+        UnixNanos::from(T),
+    )
+    .await
+    .unwrap();
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert!(input.earlier_failures.is_empty(), "{input:?}");
+    assert_eq!(input.stretches.len(), 1, "{input:?}");
+    assert_eq!(input.stretches[0].first, day(32));
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+/// February 15, 2026 is `on(2, 15)`: a month and a day of 2026 (`day` counts January on).
+fn on(month: u32, n: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, month, n).unwrap()
+}
+
+/// Registers an engine run of `version` in paper trading, trading `symbol`, from `start`.
+async fn start_run(client: &Client, version: StrategyVersionId, symbol: &str, start: NaiveDate) {
+    trial_registry::insert_live(
+        client,
+        version,
+        "paper",
+        &[symbol.to_owned()],
+        engine_start_on(start),
+        UnixNanos::from(T),
+    )
+    .await
+    .unwrap();
+}
+
+/// Inserts one paper equity row per value of `values`, on consecutive days from `first`.
+async fn record_values(
+    client: &Client,
+    version: StrategyVersionId,
+    environment: &str,
+    first: NaiveDate,
+    values: &[Decimal],
+) {
+    for (index, &equity) in values.iter().enumerate() {
+        let date = first + chrono::Days::new(u64::try_from(index).unwrap());
+        account_equity::insert(
+            client,
+            version,
+            environment,
+            date,
+            equity,
+            UnixNanos::from(T),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// The equity of `len` days that moves the opposite way to `wave_equity_of` from its second day:
+/// 100 on day 1, then down 10% and up 10% alternately (the returns `negated_wave_returns_of`).
+fn negated_wave_equity_of(len: usize) -> Vec<Decimal> {
+    let mut equity = vec![dec("100")];
+    for index in 1..len {
+        let factor = if index % 2 == 1 {
+            dec("0.9")
+        } else {
+            dec("1.1")
+        };
+        let previous = equity.last().copied().unwrap_or_else(|| dec("100"));
+        equity.push(previous * factor);
+    }
+    equity
+}
+
+/// The universe-change fixtures: the wave equity of every January to March day, a candidate and a
+/// clean tracking run over the same days with the wave's returns. The engine trades AAPL from
+/// January 1; the tests add the SPY runs they need.
+async fn wave_quarter(client: &Client, v: StrategyVersionId) {
+    record_wave(client, v, "paper", &day_range(1, 90)).await;
+    backtest_with_costs(client, v, &wave_returns_of(90), costs_a()).await;
+    start_run(client, v, "AAPL", day(1)).await;
+    tracking_run(client, v, &days(&day_range(1, 90)), &wave_returns_of(90)).await;
+}
+
+#[tokio::test]
+async fn a_run_after_a_universe_change_starts_at_the_next_month() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    wave_quarter(&client, v).await;
+    // The engine moves to SPY on February 15: its February rows are left out, and its comparison
+    // starts in March, with the first change of March skipped as in an engine's first run.
+    start_run(&client, v, "SPY", on(2, 15)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert_eq!(input.leading_skipped, 15, "{input:?}");
+    assert!(input.gaps.is_empty());
+    assert_eq!(input.stretches.len(), 1, "{input:?}");
+    let stretch = &input.stretches[0];
+    assert_eq!((stretch.first, stretch.last), (on(3, 3), on(3, 31)));
+    assert_eq!(stretch.live.len(), 29);
+    assert!(input.earlier_failures.is_empty());
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(
+        gate.note.contains("15 leading sessions are left out"),
+        "{}",
+        gate.note
+    );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_engines_first_run_is_not_cut_at_a_month_end() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 90)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(90), costs_a()).await;
+    tracking_run(&client, v, &days(&day_range(1, 90)), &wave_returns_of(90)).await;
+    // The first run of the engine starts in cash on February 15: nothing before it is compared,
+    // and February's sessions are paired like the others.
+    start_run(&client, v, "SPY", on(2, 15)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    // February 15 is the start and February 16 the first change, as on January 1.
+    assert_eq!(input.leading_skipped, 1);
+    assert_eq!(input.stretches.len(), 1, "{input:?}");
+    let stretch = &input.stretches[0];
+    assert_eq!((stretch.first, stretch.last), (on(2, 17), on(3, 31)));
+    assert_eq!(stretch.live.len(), 43);
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_out_of_band_month_right_after_a_universe_change_is_not_a_failure() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    // AAPL until February 14, then SPY from February 15. The SPY run's February moves the opposite
+    // way to the tracking run; its March matches it.
+    record_wave(&client, v, "paper", &day_range(1, 45)).await;
+    record_values(&client, v, "paper", on(2, 15), &negated_wave_equity_of(14)).await;
+    record_wave(&client, v, "paper", &day_range(60, 90)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(90), costs_a()).await;
+    start_run(&client, v, "AAPL", day(1)).await;
+    start_run(&client, v, "SPY", on(2, 15)).await;
+    tracking_run(&client, v, &days(&day_range(1, 90)), &wave_returns_of(90)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert!(input.earlier_failures.is_empty(), "{input:?}");
+    assert_eq!(input.leading_skipped, 15);
+    assert_eq!(input.stretches.len(), 1, "{input:?}");
+    assert_eq!(
+        (input.stretches[0].first, input.stretches[0].last),
+        (on(3, 3), on(3, 31))
+    );
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_earlier_run_after_a_universe_change_is_also_cut() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    // AAPL until February 14; SPY (the middle run) from February 15, whose February diverges;
+    // SPY again from April 15 (the current run, a new live trial).
+    record_wave(&client, v, "paper", &day_range(1, 45)).await;
+    record_values(&client, v, "paper", on(2, 15), &negated_wave_equity_of(14)).await;
+    record_wave(&client, v, "paper", &day_range(60, 151)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(151), costs_a()).await;
+    start_run(&client, v, "AAPL", day(1)).await;
+    start_run(&client, v, "SPY", on(2, 15)).await;
+    start_run(&client, v, "SPY", on(4, 15)).await;
+    tracking_run(&client, v, &days(&day_range(1, 151)), &wave_returns_of(151)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    // The middle run's February is cut, so its March and April are the only ones remembered, and
+    // they match.
+    assert!(input.earlier_failures.is_empty(), "{input:?}");
+    assert_eq!(input.unusable, None);
+    // April 15 to 30 (sixteen rows) are left out, then the first change of May: 16 and 1.
+    assert_eq!(input.leading_skipped, 17);
+    assert_eq!(input.stretches.len(), 1, "{input:?}");
+    assert_eq!(
+        (input.stretches[0].first, input.stretches[0].last),
+        (on(5, 3), on(5, 31))
+    );
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_session_missing_in_the_dropped_month_is_not_a_gap() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    wave_quarter(&client, v).await;
+    start_run(&client, v, "SPY", on(2, 15)).await;
+    // The tracking run lacks February 20 to 25, inside the month that is left out.
+    let kept: Vec<u32> = day_range(1, 90)
+        .into_iter()
+        .filter(|n| !(51..=56).contains(n))
+        .collect();
+    let returns: Vec<f64> = kept
+        .iter()
+        .map(|&n| wave_returns_of(90)[(n - 1) as usize])
+        .collect();
+    tracking_run(&client, v, &days(&kept), &returns).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert!(input.gaps.is_empty(), "{input:?}");
+    assert_eq!(input.stretches.len(), 1, "{input:?}");
+    assert_eq!(input.stretches[0].live.len(), 29);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_run_whose_equity_is_all_in_its_first_month_has_nothing_to_compare() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    // The SPY run from February 15 has equity only up to February 28: all of it is left out.
+    record_wave(&client, v, "paper", &day_range(1, 59)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(59), costs_a()).await;
+    start_run(&client, v, "AAPL", day(1)).await;
+    start_run(&client, v, "SPY", on(2, 15)).await;
+    tracking_run(&client, v, &days(&day_range(1, 59)), &wave_returns_of(59)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert_eq!(input.leading_skipped, 14);
+    assert!(
+        input.stretches.is_empty() && input.gaps.is_empty(),
+        "{input:?}"
+    );
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(
+        gate.note.contains("14 leading sessions are left out"),
+        "{}",
+        gate.note
+    );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_with_another_start_date_is_unusable() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    // The candidate starts at the fixtures' requested start; the tracking run starts at another
+    // date and is otherwise the same.
+    backtest_with_costs(&client, v, &wave_returns()[..22], costs_a()).await;
+    tracking_run_from(
+        &client,
+        v,
+        &days(&day_range(1, 22)),
+        &wave_returns()[..22],
+        costs_a(),
+        REQUESTED_START + 5,
+    )
+    .await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, Some(UNUSABLE_INPUTS));
+    assert!(input.stretches.is_empty());
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+    assert!(gate.note.contains("start date"), "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_start_date_missing_on_both_sides_is_not_the_same_start() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 22)).await;
+    // Neither result records its requested start (older rows). A missing value is never equal,
+    // so the tracking run is not the candidate's experiment.
+    let mut candidate = result_with_costs(json!(&wave_returns()[..22]), costs_a());
+    candidate.as_object_mut().unwrap().remove("requested_start");
+    let id = register(&client, v, TrialKind::Backtest, None).await;
+    trial_result::insert(&client, id, &candidate, UnixNanos::from(T))
+        .await
+        .unwrap();
+    let mut tracked = candidate.clone();
+    tracked["dirty_build"] = json!(false);
+    tracked["session_dates"] = json!(
+        days(&day_range(1, 22))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    );
+    let id = register(
+        &client,
+        v,
+        TrialKind::Backtest,
+        Some(json!({"tracking": true})),
+    )
+    .await;
+    trial_result::insert(&client, id, &tracked, UnixNanos::from(T))
+        .await
+        .unwrap();
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, Some(UNUSABLE_INPUTS));
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn load_inputs_counts_selecting_and_registered_trials() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    backtest_with_costs(&client, v, &[0.01, -0.02], costs_a()).await;
+    tracking_run(&client, v, &days(&[5, 6]), &[0.0, 0.1]).await;
+    trial_registry::insert_live(
+        &client,
+        v,
+        "paper",
+        &["SPY".to_owned()],
+        engine_start(1),
+        UnixNanos::from(T),
+    )
+    .await
+    .unwrap();
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    assert_eq!(inputs.selection_trials, 1);
+    assert_eq!(inputs.lifetime_trials, 3);
 
     drop(client);
     db.drop_db().await.unwrap();

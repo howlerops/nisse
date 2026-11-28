@@ -22,7 +22,7 @@ use nisse_engine::{
 use nisse_risk::Limits;
 use nisse_store::{
     Store,
-    tables::{scoring, trial_registry, trial_result},
+    tables::{account_equity, scoring, trial_registry, trial_result},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde_json::{Map, Number, Value, json};
@@ -141,6 +141,10 @@ pub struct RunOptions {
     pub allow_dirty: bool,
     /// A deliberate, counted look at the holdout period. Ordinary runs must stay before it.
     pub holdout: bool,
+    /// A tracking run: the backtest the tracking gate compares the engine's results with. Allowed
+    /// only for a strategy config the engine has traded; may read the holdout period without
+    /// being a look; never shown to anything that selects or judges a strategy.
+    pub tracking: bool,
 }
 
 /// What a finished job reports.
@@ -153,27 +157,57 @@ pub struct JobOutcome {
 
 /// Runs `job` and stores its result. Steps, in order:
 ///
-/// 1. Refuse a build that cannot be replayed unless `allow_dirty` (nothing is read or written).
+/// 1. Refuse a tracking run from a build that cannot be replayed, even with `allow_dirty` (nothing
+///    is read or written). Refuse any other build that cannot be replayed unless `allow_dirty`.
 /// 2. Build the strategy from its parameters; load the risk limits and the gates.
 /// 3. Read the bars in range. No bars at all, or none for one of the requested symbols, is an
 ///    error; nothing has been written yet.
 /// 4. The holdout rule. An ordinary run whose last bar is on or after the holdout boundary is
 ///    `HoldoutTouched`. A holdout run must start before the boundary (its warm-up is ordinary
-///    history) and must reach it, else `InvalidJob`. Nothing is written in these.
+///    history) and must reach it, else `InvalidJob`. Nothing is written in these. A tracking run
+///    skips the `HoldoutTouched` refusal: the engine trades the holdout period, so the tracking
+///    run may reach past the boundary.
 /// 5. A holdout run takes `HOLDOUT_LOCK` (or is refused as busy), then checks its looks against
-///    `holdout_max_looks` (`HoldoutRetired`, nothing written). Ordinary runs take no lock.
-/// 6. Ensure the strategy version and register the trial, before the run. A holdout run is
-///    marked in its registered result, so the look counts even if the run then fails. The
-///    holdout lock is released after registration, and on every refusal between taking it and
-///    registering.
+///    `holdout_max_looks` (`HoldoutRetired`, nothing written). Ordinary and tracking runs take
+///    no lock and do not check looks.
+/// 6. Ensure the strategy version and register the trial, before the run. A tracking run must
+///    have a `live` trial for its config (`latest_live`), the job's symbols must be that trial's,
+///    and its last bar's UTC date must be on or after the UTC date of the engine's first session;
+///    otherwise `InvalidJob`. It must also have recorded equity: its window runs from the later of
+///    the engine's current run's start date and the config's first equity row, to its last equity
+///    row (the `live` environment's rows if it has any, else paper's). No equity at all, or none
+///    since the current run started, is `InvalidJob`. The strategy version is ensured before these
+///    checks, so a refused tracking run may leave a `strategy_version` row, but no trial. A holdout
+///    run is marked in its registered result, so the look counts even if the run then fails. A
+///    tracking run is marked `{"tracking": true}`. The holdout lock is released after
+///    registration, and on every refusal between taking it and registering.
 /// 7. Run the backtest. On failure the trial stays registered with no result.
-/// 8. Store the result.
+/// 8. Store the result. It carries `"tracking"` and `"holdout_sessions"` (counted only for a
+///    holdout run, 0 otherwise). A tracking run is then redacted by `redact_for_tracking`: it
+///    stores the returns of the sessions within its window (the engine's recorded sessions, see
+///    step 6), with their `"session_dates"`, the window's `"tracking_start"` and `"tracking_end"`
+///    dates, and nulls every figure computed over the whole span (summary, final equity, fees,
+///    drawdown mode, blocked orders, risk events, decisions, fills). A tracking run must reveal
+///    nothing about the days outside what the engine actually did: its config may be on paper
+///    before it has passed the holdout gate, and a config switched off long ago must not reveal
+///    its later returns. Ordinary and holdout runs store their result unchanged.
 pub async fn run_backtest_job(
     store: &Store,
     job: &BacktestJob,
     options: RunOptions,
     now: UnixNanos,
 ) -> Result<JobOutcome, EvalError> {
+    if options.holdout && options.tracking {
+        return Err(EvalError::InvalidJob(
+            "a run is either a holdout run or a tracking run, not both".to_owned(),
+        ));
+    }
+    if options.tracking && !options.replayable {
+        return Err(EvalError::InvalidJob(
+            "a tracking run must be made from a clean build: --allow-dirty does not apply to it"
+                .to_owned(),
+        ));
+    }
     if !options.replayable && !options.allow_dirty {
         return Err(EvalError::DirtyBuild);
     }
@@ -239,7 +273,7 @@ pub async fn run_backtest_job(
                 "a holdout run must reach into the holdout period".to_owned(),
             ));
         }
-    } else if last_session.as_u64() >= boundary.as_u64() {
+    } else if !options.tracking && last_session.as_u64() >= boundary.as_u64() {
         return Err(EvalError::HoldoutTouched(format!(
             "the holdout starts {}, but the bars run to {}",
             gates.holdout_start_text(),
@@ -271,7 +305,7 @@ pub async fn run_backtest_job(
         parent_id: None,
         ts: now,
     };
-    let (strategy_version_id, trial_id) = if options.holdout {
+    let (strategy_version_id, trial_id, tracking) = if options.holdout {
         // Held from the look-count check until the trial is registered, so two holdout runs
         // cannot both pass the check. Released on every path once taken.
         if !scoring::try_advisory_lock(store.client(), scoring::HOLDOUT_LOCK).await? {
@@ -283,7 +317,12 @@ pub async fn run_backtest_job(
         let registered = register_trial(
             store,
             &version,
-            (data_start, data_end),
+            &RunSpan {
+                data: (data_start, data_end),
+                last_session,
+                symbols: &job.symbols,
+                limits_hash: &limits_hash,
+            },
             options,
             gates.holdout_max_looks,
             now,
@@ -297,7 +336,12 @@ pub async fn run_backtest_job(
         register_trial(
             store,
             &version,
-            (data_start, data_end),
+            &RunSpan {
+                data: (data_start, data_end),
+                last_session,
+                symbols: &job.symbols,
+                limits_hash: &limits_hash,
+            },
             options,
             gates.holdout_max_looks,
             now,
@@ -323,18 +367,24 @@ pub async fn run_backtest_job(
     let summary = metrics::summarize(&run.equity_curve, built.sessions_per_year)
         .map_or(Value::Null, |summary| summary.to_json());
     let (returns, returns_complete) = returns_json(&run.equity_curve);
-    // Zero for an ordinary run, which is refused when its last bar reaches the boundary. For a
-    // holdout run the first session is before the boundary, so this is at most `returns.len()`.
-    let holdout_sessions = run
-        .equity_curve
-        .iter()
-        .filter(|point| point.0.as_u64() >= boundary.as_u64())
-        .count();
-    let result = json!({
+    // Counted for a holdout run only. Zero for every other run: an ordinary run is refused when
+    // its last bar reaches the boundary, so none of its sessions is in the holdout, and a tracking
+    // run is not a holdout run. A holdout run's first session is before the boundary, so this is
+    // at most `returns.len()`.
+    let holdout_sessions = if options.holdout {
+        run.equity_curve
+            .iter()
+            .filter(|point| point.0.as_u64() >= boundary.as_u64())
+            .count()
+    } else {
+        0
+    };
+    let mut result = json!({
         "summary": summary,
         "returns": returns,
         "returns_complete": returns_complete,
         "holdout": options.holdout,
+        "tracking": options.tracking,
         "holdout_start": gates.holdout_start_text(),
         "holdout_sessions": holdout_sessions,
         "git_sha": GIT_SHA,
@@ -367,6 +417,9 @@ pub async fn run_backtest_job(
         "limits_hash": limits_hash,
         "limits": limits_json,
     });
+    if let Some(window) = tracking {
+        redact_for_tracking(&mut result, &run.equity_curve, window);
+    }
     trial_result::insert(store.client(), trial_id, &result, now).await?;
 
     Ok(JobOutcome {
@@ -375,18 +428,42 @@ pub async fn run_backtest_job(
         result,
     })
 }
+/// What a run covers, as [`register_trial`] needs it.
+struct RunSpan<'a> {
+    /// `[first session, last session + 1ns)`, the trial's `data_range`.
+    data: (UnixNanos, UnixNanos),
+    last_session: UnixNanos,
+    /// The job's symbols, in the order given.
+    symbols: &'a [String],
+    /// The hash of the job's limits file.
+    limits_hash: &'a str,
+}
 
-/// The look-count check (a holdout run only), then the strategy version and the trial. A holdout
-/// run is refused here, before anything is written, once `max_looks` looks exist. Returns the
-/// strategy version id and the trial id. The caller holds `HOLDOUT_LOCK` across this call.
+/// The sessions a tracking run keeps: the UTC dates `first` to `last`, both inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackingWindow {
+    first: NaiveDate,
+    last: NaiveDate,
+}
+
+/// The look-count check (a holdout run only), then the strategy version, the tracking checks (a
+/// tracking run only) and the trial. A holdout run is refused here, before anything is written,
+/// once `max_looks` looks exist. A tracking run is refused when its config has no `live` trial,
+/// when its symbols differ from the trial's, when the UTC date of `last_session` is before the UTC
+/// date of the engine's first session, or when its window is empty: no equity is recorded for the
+/// config, or none since the engine's current run started. All of these refusals happen after the
+/// strategy version is ensured, so they may leave that row, but never a trial. Returns the
+/// strategy version id, the trial id, and for a tracking run its [`TrackingWindow`], which the
+/// result is redacted to; `None` otherwise. The caller holds `HOLDOUT_LOCK` across this call when
+/// the run is a holdout run.
 async fn register_trial(
     store: &Store,
     version: &StrategyVersion,
-    span: (UnixNanos, UnixNanos),
+    span: &RunSpan<'_>,
     options: RunOptions,
     max_looks: u32,
     now: UnixNanos,
-) -> Result<(StrategyVersionId, i64), EvalError> {
+) -> Result<(StrategyVersionId, i64, Option<TrackingWindow>), EvalError> {
     if options.holdout {
         let looks = trial_registry::holdout_count(store.client()).await?;
         if looks >= i64::from(max_looks) {
@@ -397,16 +474,168 @@ async fn register_trial(
         }
     }
     let strategy_version_id = store.ensure_strategy_version(version).await?;
+    let tracking = if options.tracking {
+        // The same series the gate report reads, and the engine's runs in its environment.
+        let (environment, equity) =
+            account_equity::preferred(store.client(), strategy_version_id).await?;
+        let Some(run) =
+            trial_registry::latest_live(store.client(), strategy_version_id, Some(environment))
+                .await?
+        else {
+            return Err(EvalError::InvalidJob(
+                "a tracking run needs a strategy config the engine has traded: no live trial is registered for it"
+                    .to_owned(),
+            ));
+        };
+        // The strategy config's hash does not cover the universe, so it is checked here: a
+        // tracking run of other symbols would be a look at a portfolio that was never traded.
+        let mut symbols: Vec<&str> = span.symbols.iter().map(String::as_str).collect();
+        symbols.sort_unstable();
+        if !symbols
+            .iter()
+            .copied()
+            .eq(run.symbols.iter().map(String::as_str))
+        {
+            return Err(EvalError::InvalidJob(format!(
+                "a tracking run must have the symbols the engine trades: {}",
+                run.symbols.join(", ")
+            )));
+        }
+        if utc_date(span.last_session) < utc_date(run.start) {
+            return Err(EvalError::InvalidJob(
+                "a tracking run must reach the engine's first session: the bars end before it"
+                    .to_owned(),
+            ));
+        }
+        // The window is the engine's recorded equity, not the bars: a config switched off months
+        // ago has no equity after its last session, so its later returns are never shown.
+        let (Some(&(first_row, _)), Some(&(last_row, _))) = (equity.first(), equity.last()) else {
+            return Err(EvalError::InvalidJob(
+                "a tracking run needs at least one session of recorded equity for this config: the engine has recorded none"
+                    .to_owned(),
+            ));
+        };
+        let window = TrackingWindow {
+            first: utc_date(run.start).max(first_row),
+            last: last_row,
+        };
+        if window.first > window.last {
+            return Err(EvalError::InvalidJob(
+                "a tracking run needs recorded equity since the engine's current run started"
+                    .to_owned(),
+            ));
+        }
+        if utc_date(span.last_session) < window.first {
+            return Err(EvalError::InvalidJob(
+                "a tracking run must reach the first recorded session: the bars end before it"
+                    .to_owned(),
+            ));
+        }
+        // The model compared with the engine must be the code and the limits the engine ran.
+        // Without this, any commit that keeps the strategy's parameters could be run over the
+        // engine's days, uncounted: a look at the holdout period for code that was never traded.
+        if !account_equity::recorded_by_build(store.client(), strategy_version_id).await? {
+            return Err(EvalError::InvalidJob(format!(
+                "a tracking run must be made from a build the engine has run for this config: \
+                 the engine has recorded no session at commit {GIT_SHA}"
+            )));
+        }
+        if let Some(engine_limits) = store.latest_limits_hash().await?
+            && engine_limits != span.limits_hash
+        {
+            return Err(EvalError::InvalidJob(
+                "a tracking run must use the limits file the engine last loaded".to_owned(),
+            ));
+        }
+        Some(window)
+    } else {
+        None
+    };
+    let registered_result = if options.tracking {
+        Some(json!({"tracking": true}))
+    } else {
+        options.holdout.then(|| json!({"holdout": true}))
+    };
     let trial = Trial {
         strategy_version_id,
         kind: TrialKind::Backtest,
-        data_start: span.0,
-        data_end: span.1,
-        result: options.holdout.then(|| json!({"holdout": true})),
+        data_start: span.data.0,
+        data_end: span.data.1,
+        result: registered_result,
         ts: now,
     };
     let trial_id = trial_registry::insert(store.client(), &trial).await?;
-    Ok((strategy_version_id, trial_id))
+    Ok((strategy_version_id, trial_id, tracking))
+}
+
+/// The keys of an ordinary result that a tracking run keeps as they are. Each describes the run's
+/// inputs (code, bars, costs, limits, holdout fields) or its classification, and none depends on
+/// prices or equity over the whole span. This is an allow-list on purpose: a key added to the
+/// result later is nulled in a tracking run and is left out unless it is added here deliberately,
+/// after checking that it reveals nothing about the span.
+pub const TRACKING_KEPT_KEYS: [&str; 18] = [
+    "holdout",
+    "tracking",
+    "holdout_start",
+    "holdout_sessions",
+    "git_sha",
+    "dirty_build",
+    "data_snapshot_id",
+    "bars_file",
+    "symbols",
+    "requested_start",
+    "requested_end",
+    "data_end",
+    "costs",
+    "summary_includes_warm_up",
+    "starting_cash",
+    "seed",
+    "limits_hash",
+    "limits",
+];
+
+/// Reduces a tracking run's result to what it may show. A tracking run is allowed to read bars
+/// past the holdout boundary, because the engine trades that period, but its config may be on
+/// paper before it has passed the holdout gate. A summary, final equity or fee total over the
+/// whole span would therefore be an uncounted look at the holdout, and so would returns from
+/// outside what the engine did. So the stored result keeps only the returns of the sessions whose
+/// UTC date is within `window` (the engine's recorded sessions, see `register_trial`), with one
+/// `session_dates` entry each, and `tracking_start` and `tracking_end` giving the window's first
+/// and last dates. Every key of the result that is not in [`TRACKING_KEPT_KEYS`] is `null`, and
+/// `sessions` counts the returns kept. The kept keys (git SHA, bar file, costs, limits, holdout
+/// fields and so on) are left as they are.
+///
+/// A return needs the equity of the session before it, so the first kept return is computed from
+/// the last curve point before the window, which is the only point before the window that the
+/// tail reveals (as one ratio). If no point is in the window, nothing is kept.
+fn redact_for_tracking(result: &mut Value, curve: &[(UnixNanos, Decimal)], window: TrackingWindow) {
+    // The curve is in time order, so its UTC dates are ascending and `partition_point` applies.
+    let first_kept = curve.partition_point(|point| utc_date(point.0) < window.first);
+    let end = curve.partition_point(|point| utc_date(point.0) <= window.last);
+    let tail = curve
+        .get(first_kept.saturating_sub(1)..end)
+        .unwrap_or_default();
+    let (returns, returns_complete) = returns_json(tail);
+    let kept = tail.len().saturating_sub(1);
+    if let Some(object) = result.as_object_mut() {
+        for (key, value) in object.iter_mut() {
+            if !TRACKING_KEPT_KEYS.contains(&key.as_str()) {
+                *value = Value::Null;
+            }
+        }
+        object.insert("returns".to_owned(), returns);
+        object.insert("returns_complete".to_owned(), json!(returns_complete));
+        object.insert("session_dates".to_owned(), session_dates(tail));
+        object.insert(
+            "tracking_start".to_owned(),
+            Value::String(window.first.to_string()),
+        );
+        object.insert(
+            "tracking_end".to_owned(),
+            Value::String(window.last.to_string()),
+        );
+        object.insert("sessions".to_owned(), json!(kept));
+    }
 }
 
 /// The daily returns `equity_t / equity_{t-1} - 1`, one per session after the first, as JSON
@@ -436,15 +665,29 @@ fn returns_json(curve: &[(UnixNanos, Decimal)]) -> (Value, bool) {
     (Value::Array(returns), complete)
 }
 
+/// The UTC date of each return's session, as `YYYY-MM-DD`: one per session after the first, in
+/// the order of `returns_json`.
+fn session_dates(curve: &[(UnixNanos, Decimal)]) -> Value {
+    Value::Array(
+        curve
+            .iter()
+            .skip(1)
+            .map(|point| Value::String(date_text(point.0)))
+            .collect(),
+    )
+}
+
+/// The UTC date of an instant. An instant past what `i64` nanoseconds can hold (the year 2262)
+/// saturates to that last date. Saturation keeps the dates of a curve in order, and no bar is
+/// that late.
+fn utc_date(ts: UnixNanos) -> NaiveDate {
+    let nanos = i64::try_from(ts.as_u64()).unwrap_or(i64::MAX);
+    DateTime::<Utc>::from_timestamp_nanos(nanos).date_naive()
+}
+
 /// The UTC date of a bar's timestamp, as `YYYY-MM-DD`.
 fn date_text(ts: UnixNanos) -> String {
-    i64::try_from(ts.as_u64())
-        .ok()
-        .map_or_else(String::new, |nanos| {
-            DateTime::<Utc>::from_timestamp_nanos(nanos)
-                .date_naive()
-                .to_string()
-        })
+    utc_date(ts).to_string()
 }
 
 /// An unknown strategy name keeps its own error; anything else about the parameters is a bad job.
@@ -598,5 +841,25 @@ mod tests {
         let end = day_nanos(date, true, "end").unwrap().as_u64();
         assert_eq!(start, 1_672_531_200 * 1_000_000_000);
         assert_eq!(end, start + 86_400 * 1_000_000_000 - 1);
+    }
+
+    #[test]
+    fn a_key_that_is_not_on_the_kept_list_is_nulled() {
+        let mut result = json!({
+            "summary": 1,
+            "max_drawdown": "0.5",
+            "symbols": ["SPY"],
+            "returns": [],
+        });
+        let day = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let window = TrackingWindow {
+            first: day,
+            last: day,
+        };
+        redact_for_tracking(&mut result, &curve(&["100", "110"]), window);
+        assert_eq!(result["max_drawdown"], Value::Null);
+        assert_eq!(result["summary"], Value::Null);
+        assert_eq!(result["symbols"], json!(["SPY"]));
+        assert_eq!(result["returns"], json!([0.1]));
     }
 }

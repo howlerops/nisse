@@ -25,15 +25,17 @@ use nisse_app::{
 use nisse_core::nautilus::{Bar, ClientOrderId, UnixNanos, VenueOrderId};
 use nisse_core::{
     AccountSnapshot, Broker, BrokerOrder, BrokerPosition, Clock, ManualClock, MarketCalendar,
-    OpenOrders, OrderIntent, ReplaceRequest, RiskEvent, RiskEventKind, Session, SubmitError,
+    OpenOrders, OrderIntent, ReplaceRequest, RiskEvent, RiskEventKind, Session, StrategyVersionId,
+    SubmitError,
 };
 use nisse_engine::{EngineError, SimBroker, SimError};
 use nisse_risk::DrawdownMode;
 use nisse_store::{
     Store,
-    tables::{engine_step::StepStatus, risk_event},
+    tables::{account_equity, engine_step::StepStatus, heartbeat, risk_event, trial_registry},
     testing::ScratchDb,
 };
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use support::{
     CancelFails, FakeMarket, Scratch, broker, close_at, count, flattening_limits, plus_minutes,
@@ -341,6 +343,32 @@ async fn a_tick_with_no_bar_file_yet_reconciles_and_writes_a_heartbeat() {
     assert_eq!(outcome.rebalance, None);
     assert_eq!(count(&f.store, "heartbeat").await, 1);
     assert_eq!(f.market.calls(), 0, "a tick never fetches bars");
+
+    f.db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tick_registers_the_live_trial_before_any_session_close() {
+    let f = fixture().await;
+    let sim = broker();
+    let clock = ManualClock::new(at(date(2025, 12, 15), 15));
+
+    tick(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+
+    // The tick registered the trial after restore, and no session has closed: no equity row.
+    assert_eq!(paper_live_trials(&f.store).await, 1);
+    assert_eq!(count(&f.store, "account_equity").await, 0);
+
+    // A session close after that adds no second trial.
+    let day = date(2025, 12, 31);
+    let clock = ManualClock::new(plus_minutes(close_at(day), 10));
+    session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+    assert_eq!(paper_live_trials(&f.store).await, 1);
+    assert_eq!(count(&f.store, "trial_registry").await, 1);
 
     f.db.drop_db().await.unwrap();
 }
@@ -1258,6 +1286,352 @@ async fn a_flattening_kill_cancels_the_resting_buys_with_the_market_closed() {
     assert!(outcome.kill_cancelled, "{outcome:?}");
     assert_eq!(outcome.rebalance, None);
     assert!(sim.open_orders().await.unwrap().orders.is_empty());
+
+    f.db.drop_db().await.unwrap();
+}
+
+/// The id of the strategy version the session-close runs registered (there is one config).
+async fn the_version(store: &Store) -> StrategyVersionId {
+    let row = store
+        .client()
+        .query_one(
+            "SELECT id FROM strategy_version ORDER BY id DESC LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    StrategyVersionId(row.get(0))
+}
+
+/// The number of `live` trials of any config in the paper environment. The result also carries
+/// the symbols, so the environment is matched by its key alone.
+async fn paper_live_trials(store: &Store) -> i64 {
+    store
+        .client()
+        .query_one(
+            "SELECT count(*) FROM trial_registry \
+             WHERE kind = 'live' AND result ->> 'environment' = 'paper'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// The equity the `observe` step of the run for `day` recorded.
+async fn observed_equity(store: &Store, day: NaiveDate) -> Decimal {
+    let (status, detail) = store
+        .step_status(&run_key(day), "observe")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StepStatus::Done);
+    detail["equity"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn session_close_records_the_account_equity() {
+    let f = fixture().await;
+    let sim = broker();
+    let day = date(2025, 12, 31);
+    let clock = ManualClock::new(plus_minutes(close_at(day), 10));
+
+    session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+
+    let version = the_version(&f.store).await;
+    let series = account_equity::daily(f.store.client(), version, "paper")
+        .await
+        .unwrap();
+    assert_eq!(series, vec![(day, observed_equity(&f.store, day).await)]);
+
+    let (status, detail) = f
+        .store
+        .step_status(&run_key(day), "equity")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StepStatus::Done);
+    assert_eq!(
+        detail["equity"]
+            .as_str()
+            .map(|text| text.parse::<Decimal>().unwrap()),
+        Some(observed_equity(&f.store, day).await)
+    );
+
+    f.db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_close_registers_one_live_trial() {
+    let f = fixture().await;
+    let sim = broker();
+    let day = date(2025, 12, 31);
+    let clock = ManualClock::new(plus_minutes(close_at(day), 10));
+    let lifetime_before = trial_registry::lifetime_count(f.store.client())
+        .await
+        .unwrap();
+
+    session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+
+    assert_eq!(paper_live_trials(&f.store).await, 1);
+    assert_eq!(count(&f.store, "trial_registry").await, 1);
+    assert_eq!(
+        trial_registry::lifetime_count(f.store.client())
+            .await
+            .unwrap(),
+        lifetime_before + 1
+    );
+    let version = the_version(&f.store).await;
+    assert!(
+        trial_registry::latest_live(f.store.client(), version, Some("paper"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    f.db.drop_db().await.unwrap();
+}
+
+/// The newest live run of the paper environment for the one strategy version of the fixture.
+async fn newest_paper_run(store: &Store) -> trial_registry::LiveRun {
+    let version = the_version(store).await;
+    trial_registry::latest_live(store.client(), version, Some("paper"))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_live_trial_records_the_engines_symbols_sorted() {
+    let f = fixture().await;
+    let sim = broker();
+    let day = date(2025, 12, 31);
+    let clock = ManualClock::new(plus_minutes(close_at(day), 10));
+
+    session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+
+    let expected: Vec<String> = SYMBOLS.iter().map(ToString::to_string).collect();
+    assert_eq!(newest_paper_run(&f.store).await.symbols, expected);
+
+    let stored: Value = f
+        .store
+        .client()
+        .query_one(
+            "SELECT result -> 'symbols' FROM trial_registry WHERE kind = 'live'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, json!(SYMBOLS));
+
+    f.db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn changing_the_engines_symbols_registers_a_new_live_trial() {
+    let f = fixture().await;
+    let sim = broker();
+    let first = date(2025, 12, 30);
+    let second = date(2025, 12, 31);
+
+    let clock = ManualClock::new(plus_minutes(close_at(first), 10));
+    session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+    let before = newest_paper_run(&f.store).await;
+
+    // The same config with VNQ removed from the universe.
+    let mut reduced = f.config.clone();
+    reduced.symbols.retain(|s| s.as_str() != "VNQ");
+    let clock = ManualClock::new(plus_minutes(close_at(second), 10));
+    let outcome = session_close(&reduced, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SessionCloseOutcome::Ran { .. }));
+
+    assert_eq!(paper_live_trials(&f.store).await, 2);
+    let after = newest_paper_run(&f.store).await;
+    let expected: Vec<String> = SYMBOLS
+        .iter()
+        .filter(|text| **text != "VNQ")
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(after.symbols, expected);
+    assert!(after.start >= before.start, "{before:?} then {after:?}");
+
+    f.db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_second_session_adds_equity_but_no_second_trial() {
+    let f = fixture().await;
+    let sim = broker();
+    let first = date(2025, 12, 30);
+    let second = date(2025, 12, 31);
+
+    let clock = ManualClock::new(plus_minutes(close_at(first), 10));
+    session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+    let clock = ManualClock::new(plus_minutes(close_at(second), 10));
+    let outcome = session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SessionCloseOutcome::Ran { .. }));
+
+    let version = the_version(&f.store).await;
+    let series = account_equity::daily(f.store.client(), version, "paper")
+        .await
+        .unwrap();
+    assert_eq!(series.len(), 2);
+    assert_eq!(series[0].0, first);
+    assert_eq!(series[1].0, second);
+    assert_eq!(paper_live_trials(&f.store).await, 1);
+
+    let (_, detail) = f
+        .store
+        .step_status(&run_key(second), "equity")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detail["equity"]
+            .as_str()
+            .map(|text| text.parse::<Decimal>().unwrap()),
+        Some(observed_equity(&f.store, second).await)
+    );
+
+    f.db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn rerunning_the_same_session_writes_no_second_equity_row() {
+    let f = fixture().await;
+    let sim = broker();
+    let day = date(2025, 12, 31);
+    let clock = ManualClock::new(plus_minutes(close_at(day), 10));
+
+    session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+    session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+
+    assert_eq!(count(&f.store, "account_equity").await, 1);
+    assert_eq!(paper_live_trials(&f.store).await, 1);
+    assert_eq!(count(&f.store, "trial_registry").await, 1);
+    // The equity step ran once: one started and one done row.
+    let steps: i64 = f
+        .store
+        .client()
+        .query_one(
+            "SELECT count(*) FROM engine_step WHERE run_key = $1 AND step = 'equity'",
+            &[&run_key(day)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(steps, 2);
+
+    f.db.drop_db().await.unwrap();
+}
+
+/// Makes the `account_equity` table unreachable under its name, as if the binary had been
+/// deployed before migration 0015: the equity insert then fails with "relation does not exist".
+/// The scratch database is the test's own, so nothing else sees the rename.
+async fn hide_account_equity(store: &Store) {
+    store
+        .client()
+        .batch_execute("ALTER TABLE account_equity RENAME TO account_equity_hidden")
+        .await
+        .unwrap();
+}
+
+/// Undoes [`hide_account_equity`].
+async fn restore_account_equity(store: &Store) {
+    store
+        .client()
+        .batch_execute("ALTER TABLE account_equity_hidden RENAME TO account_equity")
+        .await
+        .unwrap();
+}
+
+/// The newest status of the `equity` step of the run for `day`, if it has one.
+async fn equity_status(store: &Store, day: NaiveDate) -> Option<StepStatus> {
+    store
+        .step_status(&run_key(day), "equity")
+        .await
+        .unwrap()
+        .map(|(status, _)| status)
+}
+
+#[tokio::test]
+async fn a_failed_equity_write_does_not_stop_the_session_close() {
+    let f = fixture().await;
+    let sim = broker();
+    let day = date(2025, 12, 31);
+    let clock = ManualClock::new(plus_minutes(close_at(day), 10));
+    hide_account_equity(&f.store).await;
+
+    let outcome = session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+
+    assert!(matches!(outcome, SessionCloseOutcome::Ran { .. }));
+    assert_eq!(equity_status(&f.store, day).await, Some(StepStatus::Failed));
+    assert!(
+        heartbeat::latest(f.store.client(), &f.config.source)
+            .await
+            .unwrap()
+            .is_some(),
+        "the heartbeat is written after a failed equity write"
+    );
+    assert!(
+        f.store
+            .step_status(&run_key(day), "rebalance")
+            .await
+            .unwrap()
+            .is_some(),
+        "the rebalance step runs after a failed equity write"
+    );
+
+    f.db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn rerun_after_a_failed_equity_write_records_it() {
+    let f = fixture().await;
+    let sim = broker();
+    let day = date(2025, 12, 31);
+    let clock = ManualClock::new(plus_minutes(close_at(day), 10));
+    hide_account_equity(&f.store).await;
+    session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+
+    restore_account_equity(&f.store).await;
+    let outcome = session_close(&f.config, &f.market, &f.store, f.sink.clone(), &sim, &clock)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        outcome,
+        SessionCloseOutcome::Ran {
+            rebalance: RebalanceStep::AlreadyDone,
+            ..
+        }
+    ));
+    assert_eq!(count(&f.store, "account_equity").await, 1);
+    assert_eq!(equity_status(&f.store, day).await, Some(StepStatus::Done));
+    assert_eq!(paper_live_trials(&f.store).await, 1);
 
     f.db.drop_db().await.unwrap();
 }
