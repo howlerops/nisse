@@ -118,6 +118,11 @@ session by session up to the earlier of the last equity row and the last trackin
   first. If any is out of band the gate is `fail`, even when the tracking run is stale, the
   newest stretch is still short, or the newest run's stored series cannot be read. `not_evaluated` is only ever reported when nothing
   judged has failed.
+- **After a change of universe.** Nothing forces a rebalance when the engine's symbols
+  change: it holds the old positions until the next month-end rebalance, while a tracking
+  run holds the new universe from its first day. For a run of the engine that began with a
+  universe change, the comparison therefore starts with the first session of the next
+  calendar month; the sessions before it are left out and counted in the note.
 - **A gap is reported, not hidden, and cannot hide a failure.** A session the backtest has
   and the equity series lacks (a missed session close) cannot be made up by the engine. A
   gap splits the comparison into stretches. The newest stretch is the one that must reach
@@ -129,6 +134,11 @@ session by session up to the earlier of the last equity row and the last trackin
   flat series a few days long would otherwise pass.
 - **A clean build.** A tracking run made from a build with uncommitted changes
   (`--allow-dirty`) is never used.
+- **A failure is permanent for the candidate.** Because failures are remembered across
+  tracking runs, a run judged early on few sessions can fail on noise and stay failed even
+  if a later, longer run is in band. Make one tracking run at the end of the period being
+  judged, not several along the way. The way out of a failure is a new candidate backtest,
+  which costs a counted trial: that price is deliberate.
 - **Known limits.** An earlier run of the engine (before a change of universe) can only be
   judged by tracking runs made while it was the current run: its sessions after the last
   such run are never compared, and a run whose symbols differ from the candidate's is not
@@ -146,7 +156,8 @@ session by session up to the earlier of the last equity row and the last trackin
 - **Not stale.** More than 5 equity rows after the tracking run's last session:
   `not_evaluated`, with a note to make a new tracking run.
 - **The same experiment.** The tracking run must have the same inputs (costs, symbols,
-  limits, starting cash, seed) as the version's candidate backtest, by the rule the other
+  limits, starting cash, seed) and the same requested start date as the version's candidate
+  backtest (the returns depend on the path from the start), by the rule the other
   gates already use; otherwise `not_evaluated`. A tracking run cannot be re-made with other
   costs until it fits.
 - The gate's note says what was judged: the environment, the first and last session and

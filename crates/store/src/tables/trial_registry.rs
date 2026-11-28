@@ -72,10 +72,14 @@ pub async fn insert_live<C: GenericClient>(
     Ok(row.try_get(0)?)
 }
 
-/// The symbols of a `live` trial as stored, in their stored order (empty when it has none).
+/// The symbols of a `live` trial as stored, in their stored order. Empty when it has none or
+/// when `symbols` is not an array: a malformed row must not stop the engine, which reads this
+/// on every run and would then register a fresh trial with its real symbols.
 const LIVE_RUN_COLUMNS: &str = "lower(t.data_range) AS start, \
      COALESCE(ARRAY(SELECT e.symbol \
-                    FROM jsonb_array_elements_text(t.result -> 'symbols') \
+                    FROM jsonb_array_elements_text( \
+                           CASE WHEN jsonb_typeof(t.result -> 'symbols') = 'array' \
+                                THEN t.result -> 'symbols' ELSE '[]'::jsonb END) \
                          WITH ORDINALITY AS e(symbol, position) \
                     ORDER BY e.position), \
               ARRAY[]::text[]) AS symbols";
