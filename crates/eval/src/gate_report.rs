@@ -579,15 +579,27 @@ fn segments<'a>(
 /// The rows of a run that began with a change of universe, without the rows dated in the month of
 /// its first row (the rows are ascending, so these lead), and how many were left out (see
 /// [`segments`]).
+///
+/// When that month holds a single row, the following month is left out too. The run may then
+/// have been registered on the month's last session after that session's rebalance had already
+/// been done on the old universe, in which case the engine holds the old positions for the whole
+/// of the next month. One row cannot tell that case from a change made earlier that day, so the
+/// later start is taken: it only delays the comparison.
 fn leave_out_first_month(rows: Vec<(NaiveDate, Decimal)>) -> (usize, Vec<(NaiveDate, Decimal)>) {
-    let Some(first) = rows.first().map(|row| row.0) else {
-        return (0, rows);
+    let month_of = |day: NaiveDate| (day.year(), day.month());
+    let in_month = |from: usize| {
+        let month = rows.get(from).map(|row| month_of(row.0));
+        rows.iter()
+            .skip(from)
+            .take_while(|(day, _)| Some(month_of(*day)) == month)
+            .count()
     };
-    let month = (first.year(), first.month());
-    let dropped = rows
-        .iter()
-        .take_while(|(day, _)| (day.year(), day.month()) == month)
-        .count();
+    let first_month = in_month(0);
+    let dropped = if first_month == 1 {
+        first_month + in_month(first_month)
+    } else {
+        first_month
+    };
     (dropped, rows.into_iter().skip(dropped).collect())
 }
 
@@ -769,7 +781,10 @@ fn unusable_reason(
     if run.dirty_build != Some(false) {
         return Some(UNUSABLE_DIRTY);
     }
-    if !candidate.is_some_and(|c| same_inputs(c, run) && c.requested_start == run.requested_start) {
+    // A start of 0 is what a result without the field reads as: a missing value is never equal.
+    let same_start =
+        |c: &TrialSeries| c.requested_start != 0 && c.requested_start == run.requested_start;
+    if !candidate.is_some_and(|c| same_inputs(c, run) && same_start(c)) {
         return Some(UNUSABLE_INPUTS);
     }
     let symbols = engine_symbols?;

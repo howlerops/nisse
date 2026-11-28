@@ -4017,7 +4017,7 @@ async fn register(
 
 /// The requested start date every fixture result carries, candidates and tracking runs alike (the
 /// tracking gate compares them).
-const REQUESTED_START: u64 = 0;
+const REQUESTED_START: u64 = 1_420_070_400_000_000_000;
 
 /// A backtest result as `backtest_job` stores it, with the given returns. Results stored
 /// before the run fields existed have no build state, so they are not usable.
@@ -4518,9 +4518,9 @@ async fn an_earlier_run_is_judged_only_by_tracking_runs_with_its_symbols() {
     let v = version(&client, 1).await;
     record_wave(&client, v, "paper", &day_range(1, 45)).await;
     backtest_with_costs(&client, v, &wave_returns_of(45), costs_a()).await;
-    // Days 1 to 30 belong to a run trading AAPL; days 31 to 45 to a run trading SPY, the
+    // Days 1 to 29 belong to a run trading AAPL; days 30 to 45 to a run trading SPY, the
     // candidate's symbols, so its tracking runs are usable for it.
-    for (start, symbol) in [(1, "AAPL"), (31, "SPY")] {
+    for (start, symbol) in [(1, "AAPL"), (30, "SPY")] {
         trial_registry::insert_live(
             &client,
             v,
@@ -4533,8 +4533,8 @@ async fn an_earlier_run_is_judged_only_by_tracking_runs_with_its_symbols() {
         .unwrap();
     }
     // A failing run that trades SPY covers the AAPL run's days too. It is judged for the SPY
-    // run only: its stretch of 12 sessions there (the SPY run's first month, January 31, is left
-    // out) is under the floor, so the gate is not evaluated.
+    // run only: its stretch of 12 sessions there (the SPY run's first month, January 30 and 31,
+    // is left out) is under the floor, so the gate is not evaluated.
     tracking_run(
         &client,
         v,
@@ -4550,6 +4550,44 @@ async fn an_earlier_run_is_judged_only_by_tracking_runs_with_its_symbols() {
     assert_eq!(input.stretches.len(), 1, "{input:?}");
     let gate = find(&build_report(&inputs), "tracking").clone();
     assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_universe_change_on_a_months_last_session_leaves_out_the_next_month_too() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    // 1 January to 31 March. The SPY run is registered on 31 January: one row in its first
+    // month, so the engine may hold the old positions through February.
+    let all = day_range(1, 90);
+    record_wave(&client, v, "paper", &all).await;
+    backtest_with_costs(&client, v, &wave_returns_of(90), costs_a()).await;
+    for (start, symbol) in [(1, "AAPL"), (31, "SPY")] {
+        trial_registry::insert_live(
+            &client,
+            v,
+            "paper",
+            &[symbol.to_owned()],
+            engine_start(start),
+            UnixNanos::from(T),
+        )
+        .await
+        .unwrap();
+    }
+    tracking_run(&client, v, &days(&all), &wave_returns_of(90)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    let first = input.stretches.first().expect("a stretch").first;
+    assert!(
+        first >= day(60),
+        "paired from {first}: February must be left out"
+    );
+    // 31 January and the 28 days of February, then the usual skip to the first change.
+    assert!(input.leading_skipped >= 29, "{input:?}");
 
     drop(client);
     db.drop_db().await.unwrap();

@@ -185,6 +185,43 @@ async fn a_live_trial_registered_without_symbols_reads_as_empty() {
 }
 
 #[tokio::test]
+async fn a_live_trial_with_malformed_symbols_is_still_readable() {
+    // The engine reads the newest live trial on every run; a hand-inserted row it cannot read
+    // would stop it for good (the table is append-only).
+    for (result, expected) in [
+        (json!({"environment": "paper", "symbols": "SPY"}), vec![]),
+        (json!({"environment": "paper", "symbols": {"a": 1}}), vec![]),
+        (
+            json!({"environment": "paper", "symbols": [null, "SPY"]}),
+            vec!["SPY".to_owned()],
+        ),
+    ] {
+        let db = ScratchDb::create().await;
+        let client = db.client().await.unwrap();
+        let v = version(&client, '1', "trend").await;
+        client
+            .execute(
+                "INSERT INTO trial_registry (strategy_version_id, kind, data_range, result, event_ts) \
+                 VALUES ($1, 'live', tstzrange(now(), NULL, '[)'), $2, now())",
+                &[&v.0, &result],
+            )
+            .await
+            .unwrap();
+
+        let run = trial_registry::latest_live(&client, v, None)
+            .await
+            .unwrap()
+            .expect("a live trial");
+        assert_eq!(run.symbols, expected, "{result}");
+        assert_eq!(
+            trial_registry::live_runs(&client, v, None).await.unwrap(),
+            vec![run]
+        );
+        db.drop_db().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn latest_live_is_none_without_a_live_trial() {
     let db = ScratchDb::create().await;
     let client = db.client().await.unwrap();

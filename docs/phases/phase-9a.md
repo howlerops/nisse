@@ -122,7 +122,9 @@ session by session up to the earlier of the last equity row and the last trackin
   change: it holds the old positions until the next month-end rebalance, while a tracking
   run holds the new universe from its first day. For a run of the engine that began with a
   universe change, the comparison therefore starts with the first session of the next
-  calendar month; the sessions before it are left out and counted in the note.
+  calendar month; the sessions before it are left out and counted in the note. If the run's
+  first month holds a single equity row, the month after it is left out as well: the change
+  may have been deployed on the month's last evening, after that session's rebalance.
 - **A gap is reported, not hidden, and cannot hide a failure.** A session the backtest has
   and the equity series lacks (a missed session close) cannot be made up by the engine. A
   gap splits the comparison into stretches. The newest stretch is the one that must reach
