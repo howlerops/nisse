@@ -27,7 +27,7 @@ use nisse_eval::{
 use nisse_risk::Limits;
 use nisse_store::{
     Store,
-    tables::{scoring, trial_registry, trial_result},
+    tables::{account_equity, scoring, trial_registry, trial_result},
     testing::ScratchDb,
 };
 use rust_decimal::Decimal;
@@ -247,8 +247,9 @@ fn tracking_options() -> RunOptions {
 
 /// Runs an ordinary backtest of `job` (which creates its strategy version) and registers a paper
 /// `live` trial for that version trading the job's symbols (sorted, as the engine stores them)
-/// starting at `live_from`. Returns the version. Call it before `set_holdout` moves the boundary
-/// inside the bars, since an ordinary run cannot reach it.
+/// starting at `live_from`, with paper equity recorded on every session from `live_from` (see
+/// `trading`). Returns the version. Call it before `set_holdout` moves the boundary inside the
+/// bars, since an ordinary run cannot reach it.
 async fn traded(
     store: &Store,
     client: &Client,
@@ -260,8 +261,34 @@ async fn traded(
     trading(store, client, job, &symbols, live_from).await
 }
 
-/// Like `traded`, but the paper `live` trial lists `symbols` as given.
+/// Like `traded`, but no equity is recorded for the config.
+async fn traded_unrecorded(
+    store: &Store,
+    client: &Client,
+    job: &BacktestJob,
+    live_from: UnixNanos,
+) -> StrategyVersionId {
+    let mut symbols = job.symbols.clone();
+    symbols.sort_unstable();
+    trading_unrecorded(store, client, job, &symbols, live_from).await
+}
+
+/// Like `traded`, but the paper `live` trial lists `symbols` as given. Paper equity is recorded on
+/// every session from `live_from` to the last bar.
 async fn trading(
+    store: &Store,
+    client: &Client,
+    job: &BacktestJob,
+    symbols: &[String],
+    live_from: UnixNanos,
+) -> StrategyVersionId {
+    let version = trading_unrecorded(store, client, job, symbols, live_from).await;
+    record_equity(client, version, "paper", &sessions_from(live_from)).await;
+    version
+}
+
+/// Like `trading`, but records no equity.
+async fn trading_unrecorded(
     store: &Store,
     client: &Client,
     job: &BacktestJob,
@@ -284,12 +311,45 @@ async fn trading(
     ordinary.strategy_version_id
 }
 
+/// The UTC date of a timestamp.
+fn session_day(ts: UnixNanos) -> NaiveDate {
+    let nanos = i64::try_from(ts.as_u64()).unwrap();
+    DateTime::<Utc>::from_timestamp_nanos(nanos).date_naive()
+}
+
 /// The UTC date of a timestamp, as `YYYY-MM-DD`.
 fn date_of(ts: UnixNanos) -> String {
-    let nanos = i64::try_from(ts.as_u64()).unwrap();
-    DateTime::<Utc>::from_timestamp_nanos(nanos)
-        .date_naive()
-        .to_string()
+    session_day(ts).to_string()
+}
+
+/// The bar dates (closes) on or after the UTC date of `from`.
+fn sessions_from(from: UnixNanos) -> Vec<UnixNanos> {
+    let day = session_day(from);
+    closes()
+        .into_iter()
+        .filter(|ts| session_day(*ts) >= day)
+        .collect()
+}
+
+/// Records equity of 100000 for `version` in `environment` on the UTC date of each of `sessions`.
+async fn record_equity(
+    client: &Client,
+    version: StrategyVersionId,
+    environment: &str,
+    sessions: &[UnixNanos],
+) {
+    for ts in sessions {
+        account_equity::insert(
+            client,
+            version,
+            environment,
+            session_day(*ts),
+            dec("100000"),
+            now(),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 /// The `result` column of a trial's registry row; `None` for SQL NULL (no marker).
@@ -1669,7 +1729,7 @@ async fn a_tracking_run_stores_no_whole_span_figures() {
         .await
         .unwrap();
 
-    // The tracking result has the ordinary result's keys, plus the two tracking-only keys.
+    // The tracking result has the ordinary result's keys, plus the three tracking-only keys.
     let ordinary_keys: BTreeSet<&str> = ordinary
         .result
         .as_object()
@@ -1687,6 +1747,7 @@ async fn a_tracking_run_stores_no_whole_span_figures() {
     let mut expected_keys = ordinary_keys;
     expected_keys.insert("session_dates");
     expected_keys.insert("tracking_start");
+    expected_keys.insert("tracking_end");
     assert_eq!(tracking_keys, expected_keys, "a key is not classified");
 
     // Exact partition: the non-null keys are the kept keys and the tracking keys. None of the
@@ -1697,6 +1758,7 @@ async fn a_tracking_run_stores_no_whole_span_figures() {
         "returns_complete",
         "session_dates",
         "tracking_start",
+        "tracking_end",
         "sessions",
     ];
     let expected_non_null: BTreeSet<&str> = TRACKING_KEPT_KEYS
@@ -1788,7 +1850,9 @@ async fn a_tracking_run_whose_engine_started_before_the_bars_keeps_every_return(
         outcome.result["returns"].as_array().unwrap().len(),
         SESSIONS - 1
     );
-    assert_eq!(outcome.result["tracking_start"], json!("2020-12-01"));
+    // The window starts at the first recorded equity (the first bar, 4 January 2021), which is
+    // later than the engine's start (1 December 2020). Before this change the start was 2020-12-01.
+    assert_eq!(outcome.result["tracking_start"], json!("2021-01-04"));
     assert_eq!(outcome.result["session_dates"][0], json!("2021-01-05"));
     db.drop_db().await.unwrap();
 }
@@ -1960,5 +2024,170 @@ async fn a_tracking_run_follows_the_engines_newest_live_trial() {
         json!(date_of(live_from()))
     );
     assert_eq!(outcome.result["tracking_start"], json!("2021-02-01"));
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_without_recorded_equity_is_refused() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-no-equity", &market());
+    let job = job(dir.path(), strategy_params());
+    traded_unrecorded(&store, &client, &job, live_from()).await;
+    let before = trial_count(&client).await;
+
+    let err = run_backtest_job(&store, &job, tracking_options(), now())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, EvalError::InvalidJob(ref m) if m.contains("recorded none")),
+        "{err}"
+    );
+    assert_eq!(trial_count(&client).await, before);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_stops_at_the_last_recorded_session() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-stops", &market());
+    let job = job(dir.path(), strategy_params());
+    let version = traded_unrecorded(&store, &client, &job, live_from()).await;
+    // Ten sessions of equity after the engine started; the bars run on for months.
+    let recorded = sessions_from(live_from());
+    let first_ten = &recorded[..10];
+    record_equity(&client, version, "paper", first_ten).await;
+    let last_recorded = date_of(first_ten[9]);
+
+    let outcome = run_backtest_job(&store, &job, tracking_options(), now())
+        .await
+        .unwrap();
+
+    let dates: Vec<&str> = outcome.result["session_dates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap())
+        .collect();
+    assert_eq!(dates.len(), 10);
+    assert_eq!(dates.first().copied(), Some("2021-02-01"));
+    assert_eq!(dates.last().copied(), Some(last_recorded.as_str()));
+    assert!(dates.iter().all(|d| *d <= last_recorded.as_str()));
+    assert_eq!(outcome.result["tracking_end"], json!(last_recorded));
+    assert_eq!(outcome.result["sessions"], json!(10));
+    assert_eq!(outcome.result["returns"].as_array().unwrap().len(), 10);
+    // The bars do continue past the window: sessions after it exist and are not kept.
+    assert!(closes().iter().any(|ts| date_of(*ts) > last_recorded));
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tracking_run_starts_at_the_first_recorded_session() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-first-recorded", &market());
+    let job = job(dir.path(), strategy_params());
+    // The engine started on 1 December 2020, but its equity begins on 1 February 2021.
+    let version = traded_unrecorded(&store, &client, &job, utc(2020, 12, 1, 0, 0, 0, 0)).await;
+    record_equity(&client, version, "paper", &sessions_from(live_from())).await;
+
+    let outcome = run_backtest_job(&store, &job, tracking_options(), now())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.result["tracking_start"], json!("2021-02-01"));
+    assert_eq!(outcome.result["session_dates"][0], json!("2021-02-01"));
+    assert_eq!(
+        outcome.result["tracking_end"],
+        json!(date_of(*closes().last().unwrap()))
+    );
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn equity_from_before_the_current_run_does_not_count() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-old-equity", &market());
+    let job = job(dir.path(), strategy_params());
+    // The current run starts on 1 February 2021; its only equity is from January, before it.
+    let version = traded_unrecorded(&store, &client, &job, live_from()).await;
+    let january: Vec<UnixNanos> = sessions_from(utc(2021, 1, 4, 0, 0, 0, 0))
+        .into_iter()
+        .filter(|ts| date_of(*ts).as_str() < "2021-02-01")
+        .collect();
+    assert!(!january.is_empty());
+    record_equity(&client, version, "paper", &january).await;
+    let before = trial_count(&client).await;
+
+    let err = run_backtest_job(&store, &job, tracking_options(), now())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, EvalError::InvalidJob(ref m) if m.contains("since the engine's current run started")),
+        "{err}"
+    );
+    assert_eq!(trial_count(&client).await, before);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dirty_tracking_run_is_refused_even_with_allow_dirty() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-dirty", &market());
+    let job = job(dir.path(), strategy_params());
+    traded(&store, &client, &job, live_from()).await;
+    let trials_before = trial_count(&client).await;
+    let versions_before = version_count(&client).await;
+    let dirty = RunOptions {
+        tracking: true,
+        ..options(false, true, false)
+    };
+
+    let err = run_backtest_job(&store, &job, dirty, now())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, EvalError::InvalidJob(ref m) if m.contains("clean build")),
+        "{err}"
+    );
+    assert_eq!(trial_count(&client).await, trials_before);
+    assert_eq!(version_count(&client).await, versions_before);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_equity_is_preferred_over_paper_for_the_window() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let store = Store::new(db.client().await.unwrap());
+    let dir = bars_dir("tracking-live-preferred", &market());
+    let job = job(dir.path(), strategy_params());
+    let version = traded_unrecorded(&store, &client, &job, live_from()).await;
+    // Paper runs on to the last bar; live equity stops after ten sessions.
+    let all = sessions_from(live_from());
+    record_equity(&client, version, "paper", &all).await;
+    let live_only = &all[..10];
+    record_equity(&client, version, "live", live_only).await;
+    let last_live = date_of(live_only[9]);
+
+    let outcome = run_backtest_job(&store, &job, tracking_options(), now())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.result["tracking_end"], json!(last_live));
+    assert_eq!(outcome.result["sessions"], json!(10));
+    let dates = outcome.result["session_dates"].as_array().unwrap();
+    assert_eq!(dates.last(), Some(&json!(last_live)));
     db.drop_db().await.unwrap();
 }
