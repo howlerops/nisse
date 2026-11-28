@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use nisse_core::nautilus::UnixNanos;
 use nisse_core::{StrategyVersionId, Trial};
-use tokio_postgres::GenericClient;
+use tokio_postgres::{GenericClient, Row};
 
 use crate::{
     StoreError,
@@ -72,6 +72,36 @@ pub async fn insert_live<C: GenericClient>(
     Ok(row.try_get(0)?)
 }
 
+/// The symbols of a `live` trial as stored, in their stored order (empty when it has none).
+const LIVE_RUN_COLUMNS: &str = "lower(t.data_range) AS start, \
+     COALESCE(ARRAY(SELECT e.symbol \
+                    FROM jsonb_array_elements_text(t.result -> 'symbols') \
+                         WITH ORDINALITY AS e(symbol, position) \
+                    ORDER BY e.position), \
+              ARRAY[]::text[]) AS symbols";
+
+/// The `live` trials of `version`'s strategy config, among every strategy version with the same
+/// `config_hash`, optionally of one environment.
+const LIVE_RUN_FILTER: &str = "FROM trial_registry t \
+     JOIN strategy_version v ON v.id = t.strategy_version_id \
+     WHERE t.kind = 'live' \
+       AND v.config_hash = (SELECT config_hash FROM strategy_version WHERE id = $1) \
+       AND ($2::text IS NULL OR t.result ->> 'environment' = $2)";
+
+/// Builds a [`LiveRun`] from a row selected with [`LIVE_RUN_COLUMNS`].
+fn live_run(row: &Row) -> Result<LiveRun, StoreError> {
+    let start: Option<DateTime<Utc>> = row.try_get("start")?;
+    let Some(start) = start else {
+        return Err(StoreError::Data(
+            "a live trial has no start to its data range".to_owned(),
+        ));
+    };
+    Ok(LiveRun {
+        start: from_ts(start)?,
+        symbols: row.try_get("symbols")?,
+    })
+}
+
 /// The engine's current run of `version`'s strategy config: the newest `live` trial of any
 /// strategy version with the same `config_hash`. With `environment` given, only trials
 /// registered for that environment count. `None` when there is none. One statement.
@@ -85,31 +115,32 @@ pub async fn latest_live<C: GenericClient>(
 ) -> Result<Option<LiveRun>, StoreError> {
     let row = client
         .query_opt(
-            "SELECT lower(t.data_range) AS start, \
-                    COALESCE(ARRAY(SELECT jsonb_array_elements_text(t.result -> 'symbols')), \
-                             ARRAY[]::text[]) AS symbols \
-             FROM trial_registry t \
-             JOIN strategy_version v ON v.id = t.strategy_version_id \
-             WHERE t.kind = 'live' \
-               AND v.config_hash = (SELECT config_hash FROM strategy_version WHERE id = $1) \
-               AND ($2::text IS NULL OR t.result ->> 'environment' = $2) \
-             ORDER BY t.id DESC LIMIT 1",
+            &format!("SELECT {LIVE_RUN_COLUMNS} {LIVE_RUN_FILTER} ORDER BY t.id DESC LIMIT 1"),
             &[&version.0, &environment],
         )
         .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let start: Option<DateTime<Utc>> = row.try_get("start")?;
-    let Some(start) = start else {
-        return Err(StoreError::Data(
-            "a live trial has no start to its data range".to_owned(),
-        ));
-    };
-    Ok(Some(LiveRun {
-        start: from_ts(start)?,
-        symbols: row.try_get("symbols")?,
-    }))
+    row.as_ref().map(live_run).transpose()
+}
+
+/// Every run of `version`'s strategy config the engine has registered, oldest first (by trial
+/// id): one per `live` trial, as [`latest_live`] selects them. Each run lasts until the next
+/// one starts. One statement.
+pub async fn live_runs<C: GenericClient>(
+    client: &C,
+    version: StrategyVersionId,
+    environment: Option<&str>,
+) -> Result<Vec<LiveRun>, StoreError> {
+    let rows = client
+        .query(
+            &format!("SELECT {LIVE_RUN_COLUMNS} {LIVE_RUN_FILTER} ORDER BY t.id"),
+            &[&version.0, &environment],
+        )
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(live_run(row)?);
+    }
+    Ok(out)
 }
 
 /// The number of trials that can select a strategy: every `backtest` and `shadow` trial except

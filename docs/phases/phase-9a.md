@@ -54,9 +54,14 @@ before a late run adds noise to the comparison.
 `nisse-backtest <job.json> --tracking`:
 
 - refused unless the job's strategy config has a `live` trial, unless the job's symbols are
-  exactly those of the engine's current run, and unless the bars reach the day that run
-  started (compared by UTC date; a first run late in the US evening falls on the next UTC
-  date, so the session of that evening is not part of the comparison);
+  exactly those of the engine's current run, and unless the engine has recorded at least one
+  session's equity for the config; refused from a build with uncommitted changes
+  (`--allow-dirty` does not apply to a tracking run);
+- **bounded by what the engine actually did.** The sessions kept are those from the first to
+  the last `account_equity` row of the config (the `live` environment's rows if it has any,
+  else paper's), and not before the current run started. A config that was switched off
+  months ago shows nothing after its last recorded session, so a tracking run cannot be used
+  to read a config's later holdout-period returns;
 - **shows nothing about the days before the engine ran.** A config can be put on paper
   before it has passed the holdout gate, so a tracking run must not become a free look at
   the holdout. Its stored result holds returns and session dates only for sessions on or
@@ -80,9 +85,13 @@ before a late run adds noise to the comparison.
 ### The tracking gate
 
 `nisse-gate-report` loads, for the version's config: the daily equity (the `live`
-environment's if it has any rows, else paper's), from the day the engine's current run
-started, and the newest **usable** tracking run: made from a clean build, with the symbols
-of the engine's current run and the same inputs as the candidate backtest. A newer run that
+environment's if it has any rows, else paper's), and the newest **usable** tracking run: made from a clean build, with the symbols
+of the engine's current run and the same inputs as the candidate backtest. The equity
+series is cut into the engine's runs (one per `live` trial: a changed universe starts a new
+run). The current run is what `pass` and `not_evaluated` are decided on; the earlier runs
+are still judged, each against the tracking runs that have its symbols, and a stretch out
+of band in any of them fails the gate. Changing the universe and changing it back
+therefore does not set a failure aside. A newer run that
 is not usable does not replace an older one that is, so a failed comparison cannot be set
 aside by making a run that will not be judged. The newest usable run decides `pass` and
 `not_evaluated`; a **failure is remembered across runs**: every usable run is paired and
@@ -99,8 +108,8 @@ session by session up to the earlier of the last equity row and the last trackin
   fresh risk state, so if the backtest is in a drawdown step-down at that moment the two
   hold different sizes until it ends.
 - **A failure outranks everything else.** Every stretch long enough to judge is judged
-  first. If any is out of band the gate is `fail`, even when the tracking run is stale or
-  the newest stretch is still short. `not_evaluated` is only ever reported when nothing
+  first. If any is out of band the gate is `fail`, even when the tracking run is stale, the
+  newest stretch is still short, or the newest run's stored series cannot be read. `not_evaluated` is only ever reported when nothing
   judged has failed.
 - **A gap is reported, not hidden, and cannot hide a failure.** A session the backtest has
   and the equity series lacks (a missed session close) cannot be made up by the engine. A

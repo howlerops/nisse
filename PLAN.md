@@ -114,9 +114,9 @@ Promote on statistical evidence across the whole trial history, never on paper o
 
 | Gate | Threshold |
 |---|---|
-| Trial registry | Logs every config ever evaluated; count never resets |
-| Lifetime trial budget | About 50 to 100 |
-| Deflated Sharpe ratio | ≥ 0.95 using lifetime trial count |
+| Trial registry | Logs every config ever evaluated; the record never resets |
+| Trial budget | About 50 to 100 selecting trials: backtests and shadow runs. Tracking runs and the engine's own `live` trials are registered but not counted, because they choose nothing (decided 2026-11-28, [`docs/phases/phase-9a.md`](docs/phases/phase-9a.md)) |
+| Deflated Sharpe ratio | ≥ 0.95 using the count of selecting trials |
 | Probability of backtest overfitting | ≤ 0.2 (CSCV, 16 splits) |
 | Cross-validation | Purged k-fold with embargo ≥ max holding period |
 | Holdout | Queried once per candidate, logged as a trial, retired after about 10 looks |
