@@ -9,8 +9,9 @@ use chrono::NaiveDate;
 use nisse_core::nautilus::UnixNanos;
 use nisse_core::{StrategyVersionId, Trial, TrialKind};
 use nisse_eval::gate_report::{
-    EVAL_VERSION, GateReport, GateResult, GateStatus, ReportInputs, TrackingInput, TrackingPairing,
-    TrackingStretch, TrialSeries, build_report, load_inputs, pair_tracking, store_report,
+    EVAL_VERSION, GateReport, GateResult, GateStatus, ReportInputs, TrackingFailure, TrackingInput,
+    TrackingPairing, TrackingStretch, TrialSeries, build_report, load_inputs, pair_tracking,
+    store_report,
 };
 use nisse_eval::gates::Gates;
 use nisse_eval::stats::{dsr, moments, pbo};
@@ -2211,6 +2212,7 @@ fn tracking_input(live: Vec<f64>, backtest: Vec<f64>) -> TrackingInput {
         lag_sessions: 0,
         unusable: None,
         unreadable: false,
+        earlier_failures: Vec::new(),
     }
 }
 
@@ -2630,6 +2632,70 @@ fn six_gaps_name_the_newest_five_and_the_count_of_the_rest() {
         "{}",
         gate.note
     );
+}
+
+/// A failure remembered from an older run: days 1 to 25, 25 sessions, error 0.3, gap 0.2.
+fn remembered_failure() -> TrackingFailure {
+    TrackingFailure {
+        first: day(1),
+        last: day(25),
+        sessions: 25,
+        tracking_error: 0.3,
+        max_gap: 0.2,
+    }
+}
+
+#[test]
+fn a_remembered_failure_fails_the_gate_when_the_newest_run_is_short() {
+    let r = drift(5, 0.001, 0.010);
+    let input = TrackingInput {
+        earlier_failures: vec![remembered_failure()],
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("an earlier tracking run was out of band"),
+        "{}",
+        gate.note
+    );
+    assert!(
+        gate.note.contains(
+            "(2026-01-01 to 2026-01-25, 25 sessions: tracking error 0.3000, largest gap 0.2000)"
+        ),
+        "{}",
+        gate.note
+    );
+    // The newest stretch is not judged, so the remembered error is the worst.
+    assert_eq!(gate.value, Some(0.3));
+}
+
+#[test]
+fn a_remembered_failure_fails_even_when_the_newest_run_passes() {
+    let r = drift(20, 0.001, 0.010);
+    let input = TrackingInput {
+        earlier_failures: vec![remembered_failure()],
+        ..tracking_input(r.clone(), r.clone())
+    };
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("an earlier tracking run was out of band"),
+        "{}",
+        gate.note
+    );
+}
+
+#[test]
+fn no_remembered_failure_changes_nothing() {
+    let r = drift(20, 0.001, 0.010);
+    let input = tracking_input(r.clone(), r.clone());
+    assert!(input.earlier_failures.is_empty());
+    let gate = tracking_gate_of(&r, input);
+    assert_eq!(gate.status, GateStatus::Pass, "{}", gate.note);
+    assert!(!gate.note.contains("earlier tracking run"), "{}", gate.note);
 }
 
 // ---- pairing the live and tracking returns ----------------------------------------------------
@@ -4042,6 +4108,122 @@ async fn a_newer_dirty_tracking_run_does_not_replace_a_usable_one() {
         find(&build_report(&inputs), "tracking").status,
         GateStatus::Pass
     );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+/// The negated wave returns of the first `len` January days: a tracking run that diverges from the
+/// engine's wave, far out of band.
+fn negated_wave_returns_of(len: usize) -> Vec<f64> {
+    wave_returns_of(len).into_iter().map(|r| -r).collect()
+}
+
+#[tokio::test]
+async fn a_shorter_newer_tracking_run_cannot_set_a_failure_aside() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 45)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(45), costs_a()).await;
+    tracking_run(
+        &client,
+        v,
+        &days(&day_range(1, 45)),
+        &negated_wave_returns_of(45),
+    )
+    .await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+
+    // A newer, clean, usable run that covers only the first eight days: it pairs six sessions.
+    tracking_run(&client, v, &days(&day_range(1, 8)), &wave_returns_of(8)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert_eq!(input.stretches.len(), 1);
+    assert_eq!(input.stretches[0].live.len(), 6);
+    assert_eq!(input.earlier_failures.len(), 1, "{input:?}");
+    let failure = input.earlier_failures.first().expect("a failure");
+    assert_eq!(
+        (failure.first, failure.last, failure.sessions),
+        (day(3), day(45), 43)
+    );
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::Fail, "{}", gate.note);
+    assert!(
+        gate.note
+            .contains("an earlier tracking run was out of band"),
+        "{}",
+        gate.note
+    );
+    assert!(
+        gate.note.contains("(2026-01-03 to 2026-02-14, 43 sessions"),
+        "{}",
+        gate.note
+    );
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_older_in_band_run_adds_no_failure() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 45)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(45), costs_a()).await;
+    tracking_run(&client, v, &days(&day_range(1, 45)), &wave_returns_of(45)).await;
+    tracking_run(&client, v, &days(&day_range(1, 8)), &wave_returns_of(8)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert!(input.earlier_failures.is_empty(), "{input:?}");
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
+
+    drop(client);
+    db.drop_db().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_older_unusable_run_is_not_remembered() {
+    let db = ScratchDb::create().await;
+    let client = db.client().await.unwrap();
+    let v = version(&client, 1).await;
+    record_wave(&client, v, "paper", &day_range(1, 45)).await;
+    backtest_with_costs(&client, v, &wave_returns_of(45), costs_a()).await;
+    // Out of band, but made from a build with uncommitted changes: it is never used.
+    let dirty = register(
+        &client,
+        v,
+        TrialKind::Backtest,
+        Some(json!({"tracking": true})),
+    )
+    .await;
+    let mut result = result_with_costs(json!(negated_wave_returns_of(45)), costs_a());
+    result["dirty_build"] = json!(true);
+    result["session_dates"] = json!(
+        days(&day_range(1, 45))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    );
+    trial_result::insert(&client, dirty, &result, UnixNanos::from(T))
+        .await
+        .unwrap();
+    tracking_run(&client, v, &days(&day_range(1, 8)), &wave_returns_of(8)).await;
+
+    let inputs = load_inputs(&client, v, gates()).await.unwrap();
+    let input = inputs.live.as_ref().expect("a tracking input");
+    assert_eq!(input.unusable, None);
+    assert!(input.earlier_failures.is_empty(), "{input:?}");
+    let gate = find(&build_report(&inputs), "tracking").clone();
+    assert_eq!(gate.status, GateStatus::NotEvaluated, "{}", gate.note);
 
     drop(client);
     db.drop_db().await.unwrap();

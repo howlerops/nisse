@@ -506,6 +506,7 @@ fn the_tracking_gate_is_in_the_gate_report_so_the_report_can_leave_it_out() {
             lag_sessions: 0,
             unusable: None,
             unreadable: false,
+            earlier_failures: Vec::new(),
         }),
     };
     let names: Vec<&str> = build_report(&inputs).gates.iter().map(|g| g.name).collect();
