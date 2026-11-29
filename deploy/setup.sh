@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Prepares a fresh Ubuntu 24.04 (or Debian 12+) machine to run the engine against Alpaca paper.
+# Prepares a fresh Ubuntu 24.04 (or Debian 13+) machine to run the engine against Alpaca paper.
 # See docs/runbooks/paper-run.md.
 #
 # Usage, as root, from a clean checkout of this repository at /opt/nisse:
 #   git clone https://github.com/howlerops/nisse /opt/nisse
 #   sudo /opt/nisse/deploy/setup.sh
 #
-# What it does (each step is skipped when already done, so it is safe to run again):
+# What it does. Each step is skipped when already done, so it can be run again; note that a
+# second run executes this checkout's scripts as root, and after the first run the checkout
+# belongs to the engine's user, so run it again only on a checkout you trust:
 #   1. sets the time zone to UTC (the schedule in deploy/crontab is written in UTC);
 #   2. installs Postgres, a C/C++ toolchain, git and curl with apt;
 #   3. adds swap when the machine has less than 4 GB of memory (the build needs it);
@@ -26,7 +28,8 @@ DB_NAME=nisse
 ENV_DIR=/etc/nisse
 ENV_FILE="$ENV_DIR/nisse.env"
 CHECKOUT="$(cd "$(dirname "$0")/.." && pwd)"
-MIN_MEMORY_KB=$((4 * 1024 * 1024))
+# A machine sold as 4 GB reports a little less; swap is for machines clearly below that.
+MIN_MEMORY_KB=$((3500 * 1024))
 SWAP_FILE=/swapfile
 SWAP_SIZE=4G
 
@@ -42,15 +45,19 @@ command -v apt-get >/dev/null || die "this script needs apt (Ubuntu or Debian)"
 as_engine() { sudo -u "$ENGINE_USER" -H -- "$@"; }
 as_postgres() { sudo -u postgres -H -- "$@"; }
 
-# Replaces the value of NAME in the env file, only when it is still empty. The value is passed
-# on standard input so that it never appears in a process list.
+# Sets NAME in the env file to the value on standard input, only when it is still empty. Done
+# with shell builtins alone, so the value never appears in a process list.
 fill_if_empty() {
-  local name="$1" value
-  value="$(cat)"
-  if grep -q "^${name}=\$" "$ENV_FILE"; then
-    # `|` cannot occur in the values written here (hex, and a URL built from hex).
-    sed -i "s|^${name}=\$|${name}=${value}|" "$ENV_FILE"
-  fi
+  local name="$1" value line out=""
+  IFS= read -r value || true
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "${name}=" ]]; then
+      line="${name}=${value}"
+    fi
+    out+="${line}"$'\n'
+  done < "$ENV_FILE"
+  # Same file, same owner and mode: the redirection truncates and rewrites it in place.
+  printf '%s' "$out" > "$ENV_FILE"
 }
 
 say "time zone to UTC"
@@ -62,12 +69,14 @@ apt-get update -qq
 apt-get install -y -qq postgresql postgresql-client build-essential cmake pkg-config \
   git curl ca-certificates openssl sudo cron
 
+systemctl enable --now postgresql >/dev/null
 pg_major="$(as_postgres psql -X -At -c 'SHOW server_version_num' | cut -c1-2)"
-(( pg_major >= 16 )) || die "Postgres $pg_major is installed; the store needs 16 or newer"
+(( pg_major >= 16 )) \
+  || die "Postgres $pg_major is installed; the store needs 16 or newer (Ubuntu 24.04 and Debian 13 ship one)"
 
 memory_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
 if (( memory_kb < MIN_MEMORY_KB )) && [[ "$(swapon --noheadings | wc -l)" == 0 ]]; then
-  say "less than 4 GB of memory and no swap: adding $SWAP_SIZE of swap for the build"
+  say "under 4 GB of memory and no swap: adding $SWAP_SIZE of swap for the build"
   fallocate -l "$SWAP_SIZE" "$SWAP_FILE"
   chmod 600 "$SWAP_FILE"
   mkswap -q "$SWAP_FILE"
@@ -87,7 +96,6 @@ if [[ -n "$(as_engine git -C "$CHECKOUT" status --porcelain --untracked-files=no
 fi
 
 say "database $DB_NAME"
-systemctl enable --now postgresql >/dev/null
 if [[ "$(as_postgres psql -X -At -c "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME'")" != 1 ]]; then
   as_postgres createdb "$DB_NAME"
 fi
@@ -112,7 +120,11 @@ if grep -q '^DATABASE_URL=$' "$ENV_FILE"; then
 \\set password '$db_password'
 SELECT format('CREATE ROLE %I LOGIN', :'role')
  WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'role') \\gexec
-ALTER ROLE :"role" PASSWORD :'password';
+-- An ordinary login and nothing more, whatever a role of this name was before (the dev helper
+-- scripts/dev-postgres.sh makes a superuser of the same name): the store's append-only rules
+-- rest on the engine not being able to bypass them.
+ALTER ROLE :"role" NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+  PASSWORD :'password';
 GRANT nisse_writer TO :"role";
 SQL
   printf 'postgres://%s:%s@127.0.0.1:5432/%s' "$ENGINE_USER" "$db_password" "$DB_NAME" \
@@ -125,9 +137,14 @@ chmod 600 "$ENV_FILE"
 
 say "Rust toolchain and release build (this takes a while the first time)"
 if ! as_engine test -x "/home/$ENGINE_USER/.cargo/bin/rustup"; then
-  as_engine sh -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain none' >/dev/null
+  # Downloaded to a file first, so a failed download stops here and not at the next step.
+  rustup_init="$(as_engine mktemp)"
+  as_engine curl --proto '=https' --tlsv1.2 -sSf -o "$rustup_init" https://sh.rustup.rs \
+    || die "could not download the Rust installer from sh.rustup.rs"
+  as_engine sh "$rustup_init" -y --profile minimal --default-toolchain none >/dev/null
+  rm -f "$rustup_init"
 fi
+as_engine test -x "/home/$ENGINE_USER/.cargo/bin/cargo" || die "cargo was not installed"
 # rust-toolchain.toml in the checkout pins the version; cargo installs it on first use.
 as_engine sh -c "cd '$CHECKOUT' && \"\$HOME/.cargo/bin/cargo\" build --release --locked"
 
@@ -153,5 +170,10 @@ What is left is yours (docs/runbooks/paper-run.md, from step 4):
        sudo -u $ENGINE_USER -H $CHECKOUT/deploy/engine.sh tick
   5. When that is clean, start the schedule:
        sudo -u $ENGINE_USER -H crontab $CHECKOUT/deploy/crontab
+  6. On ANOTHER machine, schedule the dead-man check (step 9 of the runbook).
+
+Keep a copy of NISSE_HOLDOUT_SALT from $ENV_FILE somewhere safe. This script chose it; it
+decides which decisions are hidden from research agents, and a rebuilt host must be given
+the same value, not a new one.
 EOF
 [[ "$status_ok" == yes ]]

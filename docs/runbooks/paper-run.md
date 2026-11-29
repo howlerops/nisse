@@ -10,7 +10,7 @@ runs the engine against Alpaca.
 ## Before the first day
 
 **The short way.** On a fresh Ubuntu 24.04 machine (2 cores and 4 GB of memory is comfortable;
-with less the script adds swap and the build is slow), as root:
+on a smaller machine the script adds swap and the build is slow), as root:
 
 ```
 git clone https://github.com/howlerops/nisse /opt/nisse
@@ -21,7 +21,9 @@ git clone https://github.com/howlerops/nisse /opt/nisse
 the database and migrations, a user `nisse` that runs everything, the release build, and
 `/etc/nisse/nisse.env` with the database URL and the holdout salt filled in. It never touches
 the Alpaca keys, does not start the schedule and opens no port; it ends by printing what is
-left, which is steps 4 to 9. It can be run again safely. It has been checked piece by piece but
+left, which is steps 4 to 9. It also chooses `NISSE_HOLDOUT_SALT`: keep a copy, because a
+rebuilt host must be given the same value. It can be run again, on a checkout you trust: a
+second run executes the checkout's scripts as root. It has been checked piece by piece but
 not yet run end to end on a fresh machine: read its output the first time.
 
 The long way, and what the script does:
