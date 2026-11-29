@@ -9,6 +9,23 @@ runs the engine against Alpaca.
 
 ## Before the first day
 
+**The short way.** On a fresh Ubuntu 24.04 machine (2 cores and 4 GB of memory is comfortable;
+with less the script adds swap and the build is slow), as root:
+
+```
+git clone https://github.com/howlerops/nisse /opt/nisse
+/opt/nisse/deploy/setup.sh
+```
+
+`deploy/setup.sh` does steps 2 and 3 below and the mechanical half of step 4: UTC, Postgres,
+the database and migrations, a user `nisse` that runs everything, the release build, and
+`/etc/nisse/nisse.env` with the database URL and the holdout salt filled in. It never touches
+the Alpaca keys, does not start the schedule and opens no port; it ends by printing what is
+left, which is steps 4 to 9. It can be run again safely. It has been checked piece by piece but
+not yet run end to end on a fresh machine: read its output the first time.
+
+The long way, and what the script does:
+
 1. **The feed** (`"feed"` in `config/engine/paper.json`) is `iex` (decided 2026-11-28):
    `iex` is free, `sip` needs the paid data subscription.
 2. **Provision one small Linux VM** with its time zone set to UTC
@@ -46,9 +63,9 @@ once more. It prints which of those were done; if any was not, it exits 1: run i
 arguments lowers the switch; nothing else does. If the host is unreachable, use the
 out-of-band steps in `docs/runbooks/kill-switch.md`.
 
-The engine's own log lines (`tracing`) are not printed anywhere yet: each command prints one
-outcome line or one error line, and the detail is in the `engine_step`, `risk_event` and
-`risk_check` tables.
+The engine's own log lines (`tracing`) go to the same `log/*.log` files as each command's
+outcome line; `NISSE_LOG` in the env file sets how much is written (default `info`). The
+detail of every run is in the `engine_step`, `risk_event` and `risk_check` tables.
 
 ## Each day, two minutes
 
